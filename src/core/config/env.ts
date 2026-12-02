@@ -78,6 +78,18 @@ const schema = z
     .default("dns.read dns.write zone.read user-details.read offline_access"),
   ACME_EMAIL: z.string().email().optional(),
   CERTIFICATE_RENEWAL_DAYS: z.coerce.number().int().min(7).max(60).default(30),
+  CERTIFICATE_SCHEDULER_INTERVAL_MINUTES: z.coerce
+    .number()
+    .int()
+    .min(5)
+    .max(1440)
+    .default(30),
+  CERTIFICATE_SCHEDULER_BATCH_SIZE: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .default(20),
   GITHUB_APP_ID: z.string().min(1).optional(),
   GITHUB_APP_SLUG: z.string().min(1).optional(),
   GITHUB_CLIENT_ID: z.string().min(1).optional(),

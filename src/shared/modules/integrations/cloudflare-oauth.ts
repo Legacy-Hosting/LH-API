@@ -1,4 +1,5 @@
 import { env } from "../../../core/config/env.js";
+import { CloudflareTokenEndpointError } from "./cloudflare-errors.js";
 
 const endpoints = {
   authorization: "https://dash.cloudflare.com/oauth2/auth",
@@ -57,30 +58,67 @@ function configuration() {
   return values as Record<keyof typeof values, string>;
 }
 
-async function cloudflareTokenError(
+export async function cloudflareTokenError(
   response: Response,
   operation: "exchange" | "refresh",
 ) {
   const ray = response.headers.get("cf-ray");
   if (response.headers.get("cf-mitigated") === "challenge") {
-    return new Error(
+    return new CloudflareTokenEndpointError(
+      operation,
+      response.status,
+      null,
       `Cloudflare token ${operation} was blocked by an upstream challenge${ray ? ` (Ray ID: ${ray})` : ""}`,
     );
   }
 
-  let providerError: string | undefined;
+  let providerError: string | null = null;
   try {
+    // Only the standard `error` code is read. error_description and any other
+    // fields are discarded so provider payloads never reach logs or the DB.
     const payload = (await response.json()) as { error?: unknown };
     if (typeof payload.error === "string") {
-      providerError = payload.error.replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 80);
+      providerError =
+        payload.error.replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 80) || null;
     }
   } catch {
     // The status code still gives a safe error when Cloudflare returns non-JSON.
   }
 
-  return new Error(
+  return new CloudflareTokenEndpointError(
+    operation,
+    response.status,
+    providerError,
     `Cloudflare token ${operation} failed with status ${response.status}${providerError ? ` (${providerError})` : ""}`,
   );
+}
+
+export type CloudflareTokenSet = {
+  access_token: string;
+  refresh_token?: string;
+  expires_in?: number;
+  token_type: string;
+  scope?: string;
+};
+
+function validTokenSet(payload: unknown): CloudflareTokenSet {
+  const value = payload as Partial<CloudflareTokenSet> | null;
+  if (
+    !value ||
+    typeof value.access_token !== "string" ||
+    !value.access_token ||
+    (value.refresh_token !== undefined &&
+      typeof value.refresh_token !== "string") ||
+    (value.expires_in !== undefined && typeof value.expires_in !== "number")
+  ) {
+    throw new CloudflareTokenEndpointError(
+      "refresh",
+      200,
+      "invalid_token_response",
+      "Cloudflare returned an invalid token response",
+    );
+  }
+  return value as CloudflareTokenSet;
 }
 
 export function cloudflareAuthorizationUrl(state: string) {
@@ -122,7 +160,10 @@ export async function exchangeCloudflareCode(code: string) {
   }>;
 }
 
-export async function refreshCloudflareAccessToken(refreshToken: string) {
+export async function refreshCloudflareAccessToken(
+  refreshToken: string,
+  fetcher: typeof fetch = fetch,
+): Promise<CloudflareTokenSet> {
   const config = configuration();
   const request = buildCloudflareTokenRequest(
     config.tokenAuthMethod as CloudflareTokenAuthMethod,
@@ -133,19 +174,33 @@ export async function refreshCloudflareAccessToken(refreshToken: string) {
       refresh_token: refreshToken,
     },
   );
-  const response = await fetch(endpoints.token, {
-    method: "POST",
-    ...request,
-    signal: AbortSignal.timeout(15_000),
-  });
+  let response: Response;
+  try {
+    response = await fetcher(endpoints.token, {
+      method: "POST",
+      ...request,
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    // Network failure or timeout. Cloudflare may still have processed the
+    // request (and rotated the refresh token); the caller logs this case.
+    throw new CloudflareTokenEndpointError(
+      "refresh",
+      0,
+      error instanceof Error && error.name === "TimeoutError"
+        ? "timeout"
+        : "network_error",
+      "Cloudflare token refresh did not complete (network error or timeout)",
+    );
+  }
   if (!response.ok) throw await cloudflareTokenError(response, "refresh");
-  return response.json() as Promise<{
-    access_token: string;
-    refresh_token?: string;
-    expires_in?: number;
-    token_type: string;
-    scope?: string;
-  }>;
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  return validTokenSet(payload);
 }
 
 export async function cloudflareUserInfo(accessToken: string) {

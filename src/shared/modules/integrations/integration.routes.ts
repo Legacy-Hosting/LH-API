@@ -10,6 +10,11 @@ import type { SessionUser } from "../auth/auth.types.js";
 import { effectiveUserId } from "../auth/support-context.js";
 import { requireTeam, teamFrom } from "../teams/team.context.js";
 import { encryptSecret } from "../../security/secrets.js";
+import { errorMessage, logEvent } from "../../observability/log.js";
+import {
+  CloudflareTokenEndpointError,
+  REAUTHORIZATION_MESSAGE,
+} from "./cloudflare-errors.js";
 import {
   cloudflareAuthorizationUrl,
   cloudflareUserInfo,
@@ -72,7 +77,8 @@ async function disconnectIntegration(
     await connection.beginTransaction();
     const [result] = await connection.execute<ResultSetHeader>(
       `UPDATE integrations SET disconnected_at=CURRENT_TIMESTAMP(3),
-         encrypted_credentials=?,token_expires_at=NULL,updated_at=CURRENT_TIMESTAMP(3)
+         encrypted_credentials=?,token_expires_at=NULL,credentials_version=credentials_version+1,
+         updated_at=CURRENT_TIMESTAMP(3)
        WHERE id=UUID_TO_BIN(?) AND team_id=UUID_TO_BIN(?) AND provider=?
          AND disconnected_at IS NULL`,
       [encryptSecret("{}"), integrationId, teamId, provider],
@@ -366,18 +372,35 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
           tokenExpiresAt: Date | null;
           createdAt: Date;
           zones: number;
+          authStatus: "connected" | "reauthorization_required";
+          authErrorCode: string | null;
+          authErrorAt: Date | null;
+          lastRefreshedAt: Date | null;
         })[]
       >(
         `SELECT BIN_TO_UUID(i.id) AS id,i.display_name AS displayName,
               JSON_UNQUOTE(JSON_EXTRACT(i.metadata,'$.scope')) AS scope,
               i.token_expires_at AS tokenExpiresAt,i.created_at AS createdAt,
+              i.auth_status AS authStatus,i.auth_error_code AS authErrorCode,
+              i.auth_error_at AS authErrorAt,i.last_refreshed_at AS lastRefreshedAt,
               COUNT(r.id) AS zones
        FROM integrations i LEFT JOIN integration_resources r ON r.integration_id=i.id AND r.resource_type='zone'
        WHERE i.team_id=UUID_TO_BIN(?) AND i.provider='cloudflare' AND i.disconnected_at IS NULL
        GROUP BY i.id ORDER BY i.created_at`,
         [team.id],
       );
-      return { data: connections, meta: { team } };
+      return {
+        data: connections.map((connection) => ({
+          ...connection,
+          reauthorizationRequired:
+            connection.authStatus === "reauthorization_required",
+          statusMessage:
+            connection.authStatus === "reauthorization_required"
+              ? REAUTHORIZATION_MESSAGE
+              : null,
+        })),
+        meta: { team },
+      };
     },
   );
 
@@ -520,7 +543,10 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
            (id,team_id,provider,auth_method,connection_scope,external_account_id,display_name,encrypted_credentials,token_expires_at,metadata,disconnected_at)
            VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'cloudflare','oauth','customer',?,?,?,?,?,NULL)
            ON DUPLICATE KEY UPDATE display_name=VALUES(display_name),encrypted_credentials=VALUES(encrypted_credentials),
-             token_expires_at=VALUES(token_expires_at),metadata=VALUES(metadata),disconnected_at=NULL,updated_at=CURRENT_TIMESTAMP(3)`,
+             token_expires_at=VALUES(token_expires_at),metadata=VALUES(metadata),disconnected_at=NULL,
+             credentials_version=credentials_version+1,auth_status='connected',auth_error_code=NULL,
+             auth_error_at=NULL,refresh_failure_count=0,last_refreshed_at=CURRENT_TIMESTAMP(3),
+             updated_at=CURRENT_TIMESTAMP(3)`,
           [
             integrationId,
             state.teamId,
@@ -565,6 +591,14 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
             [randomUUID(), integrationId, accountId, accountName],
           );
         }
+        // Domains that were parked because the grant was revoked become
+        // eligible for the certificate scheduler again. Nothing is queued here:
+        // the scheduler applies its normal checks (agent online, routes, dedupe).
+        const [released] = await connection.execute<ResultSetHeader>(
+          `UPDATE domains SET certificate_retry_at=NULL,certificate_failure_count=0
+           WHERE team_id=UUID_TO_BIN(?) AND certificate_error_code='cloudflare_reauthorization_required'`,
+          [state.teamId],
+        );
         await connection.execute(
           `INSERT INTO audit_events (team_id,user_id,product_key,action,resource_type,resource_id,metadata)
            VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'panel','integration.cloudflare.connected','integration',?,?)`,
@@ -572,10 +606,21 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
             state.teamId,
             state.userId,
             integrationId,
-            JSON.stringify({ zones: zones.length }),
+            JSON.stringify({
+              zones: zones.length,
+              reauthorized: Boolean(existing[0]),
+              domainsReleased: released.affectedRows,
+            }),
           ],
         );
         await connection.commit();
+        logEvent("info", "cloudflare.oauth.connected", {
+          integrationId,
+          teamId: state.teamId,
+          correlationId: request.id,
+          reauthorized: Boolean(existing[0]),
+          domainsReleased: released.affectedRows,
+        });
       } catch (error) {
         await connection.rollback();
         throw error;
@@ -585,7 +630,17 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
       redirect.searchParams.set("integration", "cloudflare_connected");
       return reply.redirect(redirect.toString());
     } catch (error) {
-      request.log.error(error);
+      // Log the sanitized message only: the error never contains the
+      // authorization code or tokens, and the request query is not logged.
+      logEvent("error", "cloudflare.oauth.connect_failed", {
+        teamId: state.teamId,
+        correlationId: request.id,
+        errorType:
+          error instanceof CloudflareTokenEndpointError
+            ? (error.providerError ?? `http_${error.status}`)
+            : "connect_failed",
+        message: errorMessage(error),
+      });
       redirect.searchParams.set("integration", "cloudflare_failed");
       return reply.redirect(redirect.toString());
     }

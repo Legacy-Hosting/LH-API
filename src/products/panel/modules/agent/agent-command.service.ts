@@ -10,8 +10,26 @@ import {
   removeCloudflareRecord,
 } from "../../../../shared/modules/integrations/cloudflare-api.js";
 import { env } from "../../../../core/config/env.js";
+import { errorMessage, logEvent } from "../../../../shared/observability/log.js";
+import {
+  recordDomainCertificateFailure,
+  recordDomainCertificateSuccess,
+} from "../domains/certificate-state.js";
+import {
+  classifyCertificateFailureOutput,
+  classifyPreparationError,
+  CommandPreparationError,
+  DELIVERY_LEASE_SECONDS,
+  leaseExpiryDecision,
+  MAX_DELIVERY_ATTEMPTS,
+  PREPARATION_LEASE_SECONDS,
+  preparationFailureDecision,
+  PROGRESS_LEASE_EXTENSION_SECONDS,
+  type PreparationFailure,
+} from "./command-lifecycle.js";
 import { randomUUID } from "node:crypto";
-import type { RowDataPacket } from "mysql2";
+import type { RowDataPacket, ResultSetHeader } from "mysql2";
+import type { Pool, PoolConnection } from "mysql2/promise";
 
 type CommandType =
   | "deploy"
@@ -24,11 +42,28 @@ type CommandType =
   | "logs"
   | "write_persistent_file";
 
+const CERTIFICATE_COMMANDS: ReadonlySet<string> = new Set([
+  "configure_proxy",
+  "renew_certificate",
+]);
+const LIFECYCLE_COMMANDS: ReadonlySet<string> = new Set([
+  "deploy",
+  "start",
+  "stop",
+  "restart",
+  "delete",
+]);
+
 type CommandRow = RowDataPacket & {
   id: string;
   commandType: CommandType;
   payload: string | Record<string, unknown>;
+  attempts: number;
+  preparationAttempts: number;
+  correlationId: string | null;
+  deploymentId: string | null;
   applicationId: string | null;
+  applicationName: string | null;
   teamId: string | null;
   storagePath: string | null;
   processName: string | null;
@@ -36,6 +71,7 @@ type CommandRow = RowDataPacket & {
   repository: string | null;
   branch: string | null;
   runtime: string | Record<string, unknown> | null;
+  domainId: string | null;
   hostname: string | null;
   rootDomain: string | null;
 };
@@ -64,6 +100,27 @@ type ProcessRow = RowDataPacket & {
   rootDomain: string | null;
 };
 
+export type CommandDependencies = {
+  database: () => Pool;
+  cloudflareAccessForZone: (
+    teamId: string,
+    rootDomain: string,
+    context?: { correlationId?: string },
+  ) => Promise<{ integrationId: string; zoneId: string; accessToken: string }>;
+  createGitHubInstallationToken: (
+    installationId: number,
+    repositoryIds: number[],
+  ) => Promise<{ token: string; expires_at: string }>;
+  acmeEmail: () => string | undefined;
+};
+
+export const defaultCommandDependencies: CommandDependencies = {
+  database,
+  cloudflareAccessForZone,
+  createGitHubInstallationToken,
+  acmeEmail: () => env.ACME_EMAIL,
+};
+
 function json<T>(value: string | T | null): T | null {
   if (typeof value !== "string") return value;
   try {
@@ -81,48 +138,148 @@ function previousApplicationStatus(payload: Record<string, unknown>) {
     : "failed";
 }
 
+function commandLogFields(nodeId: string, command: CommandRow) {
+  return {
+    commandId: command.id,
+    commandType: command.commandType,
+    nodeId,
+    teamId: command.teamId,
+    applicationId: command.applicationId,
+    domainId: command.domainId,
+    hostname: command.hostname,
+    correlationId: command.correlationId ?? command.id,
+  };
+}
+
+async function inTransaction<T>(
+  pool: Pool,
+  action: (connection: PoolConnection) => Promise<T>,
+) {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await action(connection);
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
 export async function appendAgentCommandOutput(
   nodeId: string,
   input: { commandId: string; leaseToken: string; chunk: string },
+  dependencies: CommandDependencies = defaultCommandDependencies,
 ) {
-  await database().execute(
+  // Progress keeps a delivered lease alive, but never shortens it.
+  const [updated] = await dependencies.database().execute<ResultSetHeader>(
     `UPDATE node_commands SET output=RIGHT(CONCAT(COALESCE(output,''),?),200000),
-       lease_expires_at=CURRENT_TIMESTAMP(3)+INTERVAL 5 MINUTE
+       lease_expires_at=GREATEST(lease_expires_at,CURRENT_TIMESTAMP(3)+INTERVAL ? SECOND)
      WHERE id=UUID_TO_BIN(?) AND node_id=UUID_TO_BIN(?) AND status='leased'
        AND lease_token_hash=? AND lease_expires_at>CURRENT_TIMESTAMP(3)`,
     [
       input.chunk,
+      PROGRESS_LEASE_EXTENSION_SECONDS,
       input.commandId,
       nodeId,
       tokenHash(input.leaseToken),
     ],
   );
-  const [commands] = await database().query<
+  if (updated.affectedRows !== 1)
+    throw new Error("invalid_or_expired_command_lease");
+  const [commands] = await dependencies.database().query<
     (RowDataPacket & { cancelRequested: number })[]
   >(
     `SELECT cancel_requested_at IS NOT NULL AS cancelRequested FROM node_commands
-     WHERE id=UUID_TO_BIN(?) AND node_id=UUID_TO_BIN(?) AND status='leased'
-       AND lease_token_hash=? AND lease_expires_at>CURRENT_TIMESTAMP(3) LIMIT 1`,
-    [input.commandId, nodeId, tokenHash(input.leaseToken)],
+     WHERE id=UUID_TO_BIN(?) AND node_id=UUID_TO_BIN(?) LIMIT 1`,
+    [input.commandId, nodeId],
   );
-  if (!commands[0]) throw new Error("invalid_or_expired_command_lease");
   return { cancelRequested: Boolean(commands[0]?.cancelRequested) };
 }
 
-export async function claimAgentCommand(nodeId: string) {
-  const [nodes] = await database().query<
-    (RowDataPacket & { agentMode: string })[]
-  >(
-    "SELECT agent_mode AS agentMode FROM nodes WHERE id=UUID_TO_BIN(?) LIMIT 1",
-    [nodeId],
-  );
-  if (nodes[0]?.agentMode !== "hosting-node") return null;
+/**
+ * Marks a command failed after it left the agent's hands (preparation failure
+ * or exhausted lease) and applies the same side effects a failed agent result
+ * would: deployment, application and domain state plus a notification.
+ */
+async function finalizeCommandFailure(
+  connection: PoolConnection,
+  nodeId: string,
+  command: {
+    id: string;
+    commandType: string;
+    deploymentId: string | null;
+    applicationId: string | null;
+    applicationName: string | null;
+    teamId: string | null;
+    domainId: string | null;
+    correlationId: string | null;
+  },
+  failure: { code: string; message: string; reauthorizationRequired: boolean },
+) {
+  if (command.deploymentId) {
+    await connection.execute(
+      `UPDATE deployments SET status='failed',finished_at=CURRENT_TIMESTAMP(3)
+       WHERE id=UUID_TO_BIN(?) AND status IN ('queued','building','deploying')`,
+      [command.deploymentId],
+    );
+    if (command.teamId && command.applicationName)
+      await connection.execute(
+        `INSERT INTO notifications
+         (id,team_id,notification_type,severity,title,message,resource_type,resource_id)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'deployment_failed','error',?,?,'deployment',?)`,
+        [
+          randomUUID(),
+          command.teamId,
+          `${command.applicationName} deployment failed`.slice(0, 191),
+          failure.message.slice(0, 1_000),
+          command.deploymentId,
+        ],
+      );
+  }
+  if (command.applicationId && LIFECYCLE_COMMANDS.has(command.commandType)) {
+    await connection.execute(
+      "UPDATE applications SET status='failed' WHERE id=UUID_TO_BIN(?) AND deleted_at IS NULL",
+      [command.applicationId],
+    );
+  }
+  if (command.domainId && CERTIFICATE_COMMANDS.has(command.commandType)) {
+    await recordDomainCertificateFailure(connection, {
+      domainId: command.domainId,
+      code: failure.code,
+      message: failure.message,
+      reauthorizationRequired: failure.reauthorizationRequired,
+      commandId: command.id,
+      nodeId,
+      correlationId: command.correlationId,
+    });
+  }
+}
 
-  const connection = await database().getConnection();
-  let command: CommandRow | undefined;
-  let leaseToken = "";
-  try {
-    await connection.beginTransaction();
+type ExpiredLeaseRow = RowDataPacket & {
+  id: string;
+  commandType: string;
+  delivered: number;
+  attempts: number;
+  preparationAttempts: number;
+  deploymentId: string | null;
+  applicationId: string | null;
+  applicationName: string | null;
+  teamId: string | null;
+  domainId: string | null;
+  correlationId: string | null;
+};
+
+/** Returns expired leases of this node to the queue or fails them. */
+export async function recoverExpiredLeases(
+  nodeId: string,
+  dependencies: CommandDependencies = defaultCommandDependencies,
+) {
+  await inTransaction(dependencies.database(), async (connection) => {
+    // Cancellation requested and the agent never reported back: finish it.
     await connection.execute(
       `INSERT INTO notifications
        (id,team_id,notification_type,severity,title,message,resource_type,resource_id)
@@ -159,56 +316,129 @@ export async function claimAgentCommand(nodeId: string) {
          AND cancel_requested_at IS NOT NULL`,
       [nodeId],
     );
-    await connection.execute(
-      `UPDATE node_commands SET status=IF(attempts>=3,'failed','queued'),lease_token_hash=NULL,lease_expires_at=NULL,
-         finished_at=IF(attempts>=3,CURRENT_TIMESTAMP(3),finished_at),output=IF(attempts>=3,'Command lease expired too many times',output)
-       WHERE node_id=UUID_TO_BIN(?) AND status='leased' AND lease_expires_at<CURRENT_TIMESTAMP(3)
-         AND cancel_requested_at IS NULL`,
+
+    const [expired] = await connection.query<ExpiredLeaseRow[]>(
+      `SELECT BIN_TO_UUID(c.id) AS id,c.command_type AS commandType,
+              c.delivered_at IS NOT NULL AS delivered,c.attempts,
+              c.preparation_attempts AS preparationAttempts,
+              BIN_TO_UUID(c.deployment_id) AS deploymentId,
+              BIN_TO_UUID(c.application_id) AS applicationId,a.name AS applicationName,
+              BIN_TO_UUID(a.team_id) AS teamId,c.domain_ref AS domainId,
+              c.correlation_id AS correlationId
+       FROM node_commands c LEFT JOIN applications a ON a.id=c.application_id
+       WHERE c.node_id=UUID_TO_BIN(?) AND c.status='leased'
+         AND c.lease_expires_at<CURRENT_TIMESTAMP(3) AND c.cancel_requested_at IS NULL
+       ORDER BY c.created_at LIMIT 50 FOR UPDATE OF c SKIP LOCKED`,
       [nodeId],
     );
+    for (const lease of expired) {
+      const decision = leaseExpiryDecision({
+        delivered: Boolean(lease.delivered),
+        attempts: Number(lease.attempts),
+        preparationAttempts: Number(lease.preparationAttempts),
+      });
+      const fields = {
+        commandId: lease.id,
+        commandType: lease.commandType,
+        nodeId,
+        teamId: lease.teamId,
+        domainId: lease.domainId,
+        correlationId: lease.correlationId ?? lease.id,
+      };
+      if (decision.status === "queued") {
+        await connection.execute(
+          `UPDATE node_commands SET status='queued',lease_token_hash=NULL,lease_expires_at=NULL,
+             delivered_at=NULL,available_at=CURRENT_TIMESTAMP(3)+INTERVAL ? SECOND,
+             preparation_attempts=IF(?,preparation_attempts,LEAST(preparation_attempts+1,255)),
+             last_error_code=?,
+             output=RIGHT(CONCAT(COALESCE(output,''),?),200000)
+           WHERE id=UUID_TO_BIN(?) AND status='leased'`,
+          [
+            decision.retryInSeconds,
+            Boolean(lease.delivered),
+            decision.reason,
+            `\n[Legacy Hosting] Lease expired (${decision.reason}); retrying in ${decision.retryInSeconds}s`,
+            lease.id,
+          ],
+        );
+        logEvent("warn", "agent.command.retry_scheduled", {
+          ...fields,
+          errorType: decision.reason,
+          retryInSeconds: decision.retryInSeconds,
+          attempts: Number(lease.attempts),
+        });
+      } else {
+        await connection.execute(
+          `UPDATE node_commands SET status='failed',lease_token_hash=NULL,lease_expires_at=NULL,
+             finished_at=CURRENT_TIMESTAMP(3),last_error_code='lease_expired',
+             output=RIGHT(CONCAT(COALESCE(output,''),?),200000)
+           WHERE id=UUID_TO_BIN(?) AND status='leased'`,
+          [`\n${decision.reason}`, lease.id],
+        );
+        await finalizeCommandFailure(connection, nodeId, lease, {
+          code: "lease_expired",
+          message: `${decision.reason}. The node agent did not report a result.`,
+          reauthorizationRequired: false,
+        });
+        logEvent("error", "agent.command.permanently_failed", {
+          ...fields,
+          errorType: "lease_expired",
+          attempts: Number(lease.attempts),
+        });
+      }
+    }
+  });
+}
+
+/** Atomically takes the next ready command for preparation. */
+async function leaseNextCommand(
+  nodeId: string,
+  dependencies: CommandDependencies,
+) {
+  return inTransaction(dependencies.database(), async (connection) => {
     const [rows] = await connection.query<CommandRow[]>(
       `SELECT BIN_TO_UUID(c.id) AS id,c.command_type AS commandType,c.payload,
-              BIN_TO_UUID(c.application_id) AS applicationId,BIN_TO_UUID(a.team_id) AS teamId,
+              c.attempts,c.preparation_attempts AS preparationAttempts,
+              c.correlation_id AS correlationId,BIN_TO_UUID(c.deployment_id) AS deploymentId,
+              BIN_TO_UUID(c.application_id) AS applicationId,a.name AS applicationName,
+              BIN_TO_UUID(a.team_id) AS teamId,
               a.storage_path AS storagePath,a.pm2_process_name AS processName,
               COALESCE(p.internal_port,a.internal_port) AS internalPort,
               a.repository_full_name AS repository,a.repository_branch AS branch,a.detected_runtime AS runtime,
-              d.hostname,d.root_domain AS rootDomain
+              BIN_TO_UUID(d.id) AS domainId,d.hostname,d.root_domain AS rootDomain
        FROM node_commands c LEFT JOIN applications a ON a.id=c.application_id
        LEFT JOIN application_processes p
          ON p.id=UUID_TO_BIN(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.processId')))
        LEFT JOIN domains d ON d.id=COALESCE(
          UUID_TO_BIN(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.domainId'))),p.domain_id,a.domain_id
        )
-       WHERE c.node_id=UUID_TO_BIN(?) AND c.status='queued' AND c.attempts<3
-       ORDER BY c.created_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [nodeId],
+       WHERE c.node_id=UUID_TO_BIN(?) AND c.status='queued' AND c.attempts<?
+         AND (c.available_at IS NULL OR c.available_at<=CURRENT_TIMESTAMP(3))
+       ORDER BY c.created_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED`,
+      [nodeId, MAX_DELIVERY_ATTEMPTS],
     );
-    command = rows[0];
-    if (command) {
-      leaseToken = randomToken(32);
-      await connection.execute(
-        `UPDATE node_commands SET status='leased',lease_token_hash=?,lease_expires_at=CURRENT_TIMESTAMP(3)+INTERVAL 30 MINUTE,
-           attempts=attempts+1,started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3)) WHERE id=UUID_TO_BIN(?)`,
-        [tokenHash(leaseToken), command.id],
-      );
-      const payload = json<{ deploymentId?: string }>(command.payload);
-      if (command.commandType === "deploy" && payload?.deploymentId) {
-        await connection.execute(
-          `UPDATE deployments SET status='building',started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
-           WHERE id=UUID_TO_BIN(?) AND status='queued'`,
-          [payload.deploymentId],
-        );
-      }
-    }
-    await connection.commit();
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
-  if (!command) return null;
+    const command = rows[0];
+    if (!command) return null;
+    const leaseToken = randomToken(32);
+    // Short preparation lease: if this process dies while preparing, the
+    // command returns to the queue quickly and no delivery attempt is used.
+    const [leased] = await connection.execute<ResultSetHeader>(
+      `UPDATE node_commands SET status='leased',lease_token_hash=?,delivered_at=NULL,
+         lease_expires_at=CURRENT_TIMESTAMP(3)+INTERVAL ? SECOND
+       WHERE id=UUID_TO_BIN(?) AND status='queued'`,
+      [tokenHash(leaseToken), PREPARATION_LEASE_SECONDS, command.id],
+    );
+    if (leased.affectedRows !== 1) return null;
+    return { command, leaseToken };
+  });
+}
 
+/** Builds the payload the agent executes. Throws on preparation failure. */
+async function prepareCommand(
+  command: CommandRow,
+  dependencies: CommandDependencies,
+) {
+  const db = dependencies.database();
   let processes: ProcessRow[] = [];
   let cleanupProcessNames: string[] = [];
   let persistentPaths: { path: string; type: "file" | "directory" }[] = [];
@@ -218,7 +448,7 @@ export async function claimAgentCommand(nodeId: string) {
     routes: Array<{ prefix: string; port: number; processName: string }>;
   }> = [];
   if (command.applicationId) {
-    const [rows] = await database().query<ProcessRow[]>(
+    const [rows] = await db.query<ProcessRow[]>(
       `SELECT BIN_TO_UUID(p.id) AS id,p.name,p.pm2_process_name AS processName,
               p.process_type AS type,p.working_directory AS workingDirectory,
               p.executable,p.arguments,p.internal_port AS internalPort,
@@ -232,7 +462,7 @@ export async function claimAgentCommand(nodeId: string) {
       [command.applicationId],
     );
     processes = rows;
-    const [cleanupRows] = await database().query<
+    const [cleanupRows] = await db.query<
       (RowDataPacket & { processName: string })[]
     >(
       `SELECT pm2_process_name AS processName FROM application_process_cleanup
@@ -240,7 +470,7 @@ export async function claimAgentCommand(nodeId: string) {
       [command.applicationId],
     );
     cleanupProcessNames = cleanupRows.map((row) => row.processName);
-    const [paths] = await database().query<
+    const [paths] = await db.query<
       (RowDataPacket & {
         path: string;
         type: "file" | "directory";
@@ -252,7 +482,7 @@ export async function claimAgentCommand(nodeId: string) {
       [command.applicationId],
     );
     persistentPaths = paths;
-    const [domainRows] = await database().query<
+    const [domainRows] = await db.query<
       (RowDataPacket & {
         hostname: string;
         routingMode: "shared" | "dedicated";
@@ -265,25 +495,25 @@ export async function claimAgentCommand(nodeId: string) {
     );
     hostnames = domainRows.map((domain) => domain.hostname);
     proxies = domainRows.map((domain) => ({
-        hostname: domain.hostname,
-        routes: processes
-          .filter(
-            (process) =>
-              process.public &&
-              process.enabled &&
-              process.internalPort &&
-              (domain.routingMode === "shared"
-                ? process.hostname === command.hostname
-                : process.hostname === domain.hostname),
-          )
-          .flatMap((process) =>
-            (json<string[]>(process.routes) ?? []).map((prefix) => ({
-              prefix,
-              port: Number(process.internalPort),
-              processName: process.name,
-            })),
-          ),
-      }));
+      hostname: domain.hostname,
+      routes: processes
+        .filter(
+          (process) =>
+            process.public &&
+            process.enabled &&
+            process.internalPort &&
+            (domain.routingMode === "shared"
+              ? process.hostname === command.hostname
+              : process.hostname === domain.hostname),
+        )
+        .flatMap((process) =>
+          (json<string[]>(process.routes) ?? []).map((prefix) => ({
+            prefix,
+            port: Number(process.internalPort),
+            processName: process.name,
+          })),
+        ),
+    }));
   }
 
   const environment: Record<string, string> = {};
@@ -296,7 +526,7 @@ export async function claimAgentCommand(nodeId: string) {
     "write_persistent_file",
   ].includes(command.commandType);
   if (command.applicationId && needsEnvironment) {
-    const [variables] = await database().query<
+    const [variables] = await db.query<
       (RowDataPacket & {
         processName: string;
         variableKey: string;
@@ -341,7 +571,7 @@ export async function claimAgentCommand(nodeId: string) {
     command.repository &&
     command.teamId
   ) {
-    const [repositories] = await database().query<
+    const [repositories] = await db.query<
       (RowDataPacket & { installationId: string; repositoryId: string })[]
     >(
       `SELECT i.external_account_id AS installationId,r.external_resource_id AS repositoryId
@@ -352,8 +582,11 @@ export async function claimAgentCommand(nodeId: string) {
     );
     const repository = repositories[0];
     if (!repository)
-      throw new Error("GitHub repository installation is unavailable");
-    const access = await createGitHubInstallationToken(
+      throw new CommandPreparationError(
+        "github_repository_unavailable",
+        "GitHub repository installation is unavailable",
+      );
+    const access = await dependencies.createGitHubInstallationToken(
       Number(repository.installationId),
       [Number(repository.repositoryId)],
     );
@@ -361,21 +594,24 @@ export async function claimAgentCommand(nodeId: string) {
   }
 
   let tls: { cloudflareToken: string; acmeEmail: string } | null = null;
-  if (
-    (command.commandType === "configure_proxy" ||
-      command.commandType === "renew_certificate") &&
-    command.teamId &&
-    command.rootDomain
-  ) {
-    if (!env.ACME_EMAIL) throw new Error("ACME_EMAIL is not configured");
-    const access = await cloudflareAccessForZone(
+  if (CERTIFICATE_COMMANDS.has(command.commandType)) {
+    if (!command.teamId || !command.rootDomain || !command.domainId)
+      throw new CommandPreparationError(
+        "domain_not_found",
+        "The domain or application for this certificate command no longer exists",
+      );
+    const acmeEmail = dependencies.acmeEmail();
+    if (!acmeEmail)
+      throw new CommandPreparationError(
+        "acme_email_missing",
+        "ACME_EMAIL is not configured on the API",
+      );
+    const access = await dependencies.cloudflareAccessForZone(
       command.teamId,
       command.rootDomain,
+      { correlationId: command.correlationId ?? command.id },
     );
-    tls = {
-      cloudflareToken: access.accessToken,
-      acmeEmail: env.ACME_EMAIL,
-    };
+    tls = { cloudflareToken: access.accessToken, acmeEmail };
   }
 
   const deliveredPayload =
@@ -384,7 +620,10 @@ export async function claimAgentCommand(nodeId: string) {
     const path = deliveredPayload.path;
     const encryptedContent = deliveredPayload.encryptedContent;
     if (typeof path !== "string" || typeof encryptedContent !== "string")
-      throw new Error("Persistent file command payload is invalid");
+      throw new CommandPreparationError(
+        "payload_invalid",
+        "Persistent file command payload is invalid",
+      );
     deliveredPayload.content = decryptSecret(
       Buffer.from(encryptedContent, "base64"),
     );
@@ -392,9 +631,6 @@ export async function claimAgentCommand(nodeId: string) {
   }
 
   return {
-    id: command.id,
-    type: command.commandType,
-    leaseToken,
     payload: deliveredPayload,
     application: command.applicationId
       ? {
@@ -446,6 +682,177 @@ export async function claimAgentCommand(nodeId: string) {
   };
 }
 
+/** Converts the preparation lease into a delivery lease. */
+async function markDelivered(
+  command: CommandRow,
+  leaseToken: string,
+  dependencies: CommandDependencies,
+) {
+  return inTransaction(dependencies.database(), async (connection) => {
+    const [delivered] = await connection.execute<ResultSetHeader>(
+      `UPDATE node_commands SET delivered_at=CURRENT_TIMESTAMP(3),attempts=attempts+1,
+         lease_expires_at=CURRENT_TIMESTAMP(3)+INTERVAL ? SECOND,available_at=NULL,
+         started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
+       WHERE id=UUID_TO_BIN(?) AND status='leased' AND lease_token_hash=?
+         AND delivered_at IS NULL AND lease_expires_at>CURRENT_TIMESTAMP(3)`,
+      [DELIVERY_LEASE_SECONDS, command.id, tokenHash(leaseToken)],
+    );
+    if (delivered.affectedRows !== 1) return false;
+    const payload = json<{ deploymentId?: string }>(command.payload);
+    if (command.commandType === "deploy" && payload?.deploymentId) {
+      await connection.execute(
+        `UPDATE deployments SET status='building',started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
+         WHERE id=UUID_TO_BIN(?) AND status='queued'`,
+        [payload.deploymentId],
+      );
+    }
+    return true;
+  });
+}
+
+async function handlePreparationFailure(
+  nodeId: string,
+  command: CommandRow,
+  leaseToken: string,
+  failure: PreparationFailure,
+  dependencies: CommandDependencies,
+) {
+  const decision = preparationFailureDecision(
+    failure,
+    Number(command.preparationAttempts),
+  );
+  const fields = commandLogFields(nodeId, command);
+  const outputLine = `\n[Legacy Hosting] Command preparation failed (${failure.code}): ${failure.message}`;
+  await inTransaction(dependencies.database(), async (connection) => {
+    if (decision.status === "queued") {
+      const [updated] = await connection.execute<ResultSetHeader>(
+        `UPDATE node_commands SET status='queued',lease_token_hash=NULL,lease_expires_at=NULL,
+           preparation_attempts=LEAST(preparation_attempts+1,255),
+           available_at=CURRENT_TIMESTAMP(3)+INTERVAL ? SECOND,last_error_code=?,
+           output=RIGHT(CONCAT(COALESCE(output,''),?),200000)
+         WHERE id=UUID_TO_BIN(?) AND status='leased' AND lease_token_hash=? AND delivered_at IS NULL`,
+        [
+          decision.retryInSeconds,
+          failure.code.slice(0, 80),
+          outputLine,
+          command.id,
+          tokenHash(leaseToken),
+        ],
+      );
+      if (updated.affectedRows === 1)
+        logEvent("warn", "agent.command.retry_scheduled", {
+          ...fields,
+          errorType: failure.code,
+          retryInSeconds: decision.retryInSeconds,
+          preparationAttempts: Number(command.preparationAttempts) + 1,
+        });
+      return;
+    }
+    const [updated] = await connection.execute<ResultSetHeader>(
+      `UPDATE node_commands SET status='failed',lease_token_hash=NULL,lease_expires_at=NULL,
+         finished_at=CURRENT_TIMESTAMP(3),preparation_attempts=LEAST(preparation_attempts+1,255),
+         last_error_code=?,output=RIGHT(CONCAT(COALESCE(output,''),?),200000)
+       WHERE id=UUID_TO_BIN(?) AND status='leased' AND lease_token_hash=? AND delivered_at IS NULL`,
+      [failure.code.slice(0, 80), outputLine, command.id, tokenHash(leaseToken)],
+    );
+    if (updated.affectedRows !== 1) return;
+    await finalizeCommandFailure(connection, nodeId, command, failure);
+    logEvent("error", "agent.command.permanently_failed", {
+      ...fields,
+      errorType: failure.code,
+      needsReconnect: failure.reauthorizationRequired,
+    });
+  });
+}
+
+const MAX_COMMANDS_PER_CLAIM = 5;
+
+export async function claimAgentCommand(
+  nodeId: string,
+  dependencies: CommandDependencies = defaultCommandDependencies,
+) {
+  const [nodes] = await dependencies.database().query<
+    (RowDataPacket & { agentMode: string })[]
+  >(
+    "SELECT agent_mode AS agentMode FROM nodes WHERE id=UUID_TO_BIN(?) LIMIT 1",
+    [nodeId],
+  );
+  if (nodes[0]?.agentMode !== "hosting-node") return null;
+
+  await recoverExpiredLeases(nodeId, dependencies);
+
+  // A command whose preparation fails is resolved (re-queued with backoff or
+  // failed) and the next ready command is tried, so one broken command can
+  // never block the node's queue.
+  for (let tried = 0; tried < MAX_COMMANDS_PER_CLAIM; tried += 1) {
+    const leased = await leaseNextCommand(nodeId, dependencies);
+    if (!leased) return null;
+    const { command, leaseToken } = leased;
+    const fields = commandLogFields(nodeId, command);
+    logEvent("info", "agent.command.claimed", {
+      ...fields,
+      attempts: Number(command.attempts),
+    });
+
+    let prepared: Awaited<ReturnType<typeof prepareCommand>>;
+    try {
+      logEvent("info", "agent.command.preparation_started", fields);
+      prepared = await prepareCommand(command, dependencies);
+    } catch (error) {
+      const failure = classifyPreparationError(error);
+      logEvent("error", "agent.command.preparation_failed", {
+        ...fields,
+        errorType: failure.code,
+        permanent: failure.permanent,
+        message: failure.message,
+      });
+      try {
+        await handlePreparationFailure(
+          nodeId,
+          command,
+          leaseToken,
+          failure,
+          dependencies,
+        );
+      } catch (bookkeepingError) {
+        // The short preparation lease expires and recovery re-queues it.
+        logEvent("error", "agent.command.preparation_failure_unrecorded", {
+          ...fields,
+          errorType: "database",
+          message: errorMessage(bookkeepingError),
+        });
+        throw bookkeepingError;
+      }
+      continue;
+    }
+
+    if (!(await markDelivered(command, leaseToken, dependencies))) {
+      // The preparation lease expired and the command was recovered by another
+      // claim; never hand out a command whose lease we no longer own.
+      logEvent("warn", "agent.command.delivery_aborted", {
+        ...fields,
+        errorType: "lease_lost",
+      });
+      continue;
+    }
+    logEvent("info", "agent.command.delivered", {
+      ...fields,
+      attempts: Number(command.attempts) + 1,
+    });
+    if (CERTIFICATE_COMMANDS.has(command.commandType))
+      logEvent("info", "certificate.issuance_started", fields);
+
+    return {
+      id: command.id,
+      type: command.commandType,
+      leaseToken,
+      payload: prepared.payload,
+      application: prepared.application,
+    };
+  }
+  return null;
+}
+
 export async function completeAgentCommand(
   nodeId: string,
   input: {
@@ -459,8 +866,9 @@ export async function completeAgentCommand(
       deploymentCommitSha?: string;
     };
   },
+  dependencies: CommandDependencies = defaultCommandDependencies,
 ) {
-  const [commands] = await database().query<
+  const [commands] = await dependencies.database().query<
     (RowDataPacket & {
       id: string;
       commandType: string;
@@ -473,11 +881,13 @@ export async function completeAgentCommand(
       providerRecordId: string | null;
       deploymentId: string | null;
       applicationName: string | null;
+      correlationId: string | null;
     })[]
   >(
     `SELECT BIN_TO_UUID(c.id) AS id,c.command_type AS commandType,BIN_TO_UUID(c.application_id) AS applicationId,
             BIN_TO_UUID(c.deployment_id) AS deploymentId,c.payload,BIN_TO_UUID(a.team_id) AS teamId,a.name AS applicationName,
-            BIN_TO_UUID(d.id) AS domainId,d.hostname,d.root_domain AS rootDomain,d.provider_record_id AS providerRecordId
+            BIN_TO_UUID(d.id) AS domainId,d.hostname,d.root_domain AS rootDomain,d.provider_record_id AS providerRecordId,
+            c.correlation_id AS correlationId
      FROM node_commands c LEFT JOIN applications a ON a.id=c.application_id
      LEFT JOIN application_processes p
        ON p.id=UUID_TO_BIN(JSON_UNQUOTE(JSON_EXTRACT(c.payload,'$.processId')))
@@ -489,36 +899,58 @@ export async function completeAgentCommand(
     [input.commandId, nodeId, tokenHash(input.leaseToken)],
   );
   const command = commands[0];
-  if (!command) throw new Error("invalid_or_expired_command_lease");
+  if (!command) {
+    logEvent("warn", "agent.command.result_rejected", {
+      commandId: input.commandId,
+      nodeId,
+      errorType: "invalid_or_expired_command_lease",
+    });
+    throw new Error("invalid_or_expired_command_lease");
+  }
   const payload =
     json<{ deploymentId?: string; previousApplicationStatus?: string }>(
       command.payload,
     ) ?? {};
-  const connection = await database().getConnection();
-  try {
-    await connection.beginTransaction();
-    await connection.execute(
+  const fields = {
+    commandId: command.id,
+    commandType: command.commandType,
+    nodeId,
+    teamId: command.teamId,
+    domainId: command.domainId,
+    hostname: command.hostname,
+    correlationId: command.correlationId ?? command.id,
+  };
+  const status = input.cancelled
+    ? "cancelled"
+    : input.succeeded
+      ? "succeeded"
+      : "failed";
+  await inTransaction(dependencies.database(), async (connection) => {
+    // Conditional on the lease so a result racing a lease expiry/recovery can
+    // never overwrite the outcome of a newer delivery.
+    const [updated] = await connection.execute<ResultSetHeader>(
       `UPDATE node_commands SET status=?,
          output=IF(?, ?, RIGHT(CONCAT(COALESCE(output,''),'\n',COALESCE(?,'')),200000)),
+         last_error_code=IF(?,NULL,last_error_code),
          finished_at=CURRENT_TIMESTAMP(3),lease_token_hash=NULL,lease_expires_at=NULL
-       WHERE id=UUID_TO_BIN(?)`,
+       WHERE id=UUID_TO_BIN(?) AND node_id=UUID_TO_BIN(?) AND status='leased'
+         AND lease_token_hash=? AND lease_expires_at>CURRENT_TIMESTAMP(3)`,
       [
-        input.cancelled
-          ? "cancelled"
-          : input.succeeded
-            ? "succeeded"
-            : "failed",
+        status,
         input.succeeded,
         input.output?.slice(0, 200_000) ?? null,
         input.output?.slice(0, 200_000) ?? null,
+        input.succeeded,
         command.id,
+        nodeId,
+        tokenHash(input.leaseToken),
       ],
     );
+    if (updated.affectedRows !== 1)
+      throw new Error("invalid_or_expired_command_lease");
     if (
       command.applicationId &&
-      ["deploy", "start", "stop", "restart", "delete"].includes(
-        command.commandType,
-      )
+      LIFECYCLE_COMMANDS.has(command.commandType)
     ) {
       const successStatus = input.cancelled
         ? previousApplicationStatus(payload)
@@ -542,11 +974,7 @@ export async function completeAgentCommand(
            started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
          WHERE id=UUID_TO_BIN(?)`,
         [
-          input.cancelled
-            ? "cancelled"
-            : input.succeeded
-              ? "succeeded"
-              : "failed",
+          status,
           input.succeeded ? input.metadata?.deploymentCommitSha ?? null : null,
           command.deploymentId,
         ],
@@ -562,27 +990,37 @@ export async function completeAgentCommand(
         [command.applicationId],
       );
     }
-    if (
-      command.domainId &&
-      (command.commandType === "configure_proxy" ||
-        command.commandType === "renew_certificate")
-    ) {
-      await connection.execute(
-        `UPDATE domains SET proxy_status=?,certificate_renewed_at=IF(?,CURRENT_TIMESTAMP(3),certificate_renewed_at),
-           certificate_expires_at=IF(?, ?, certificate_expires_at),last_error=? WHERE id=UUID_TO_BIN(?)`,
-        [
-          input.succeeded ? "active" : "error",
-          input.succeeded,
-          Boolean(input.metadata?.certificateExpiresAt),
-          input.metadata?.certificateExpiresAt
-            ? new Date(input.metadata.certificateExpiresAt)
-            : null,
-          input.succeeded
-            ? null
-            : (input.output?.slice(0, 4000) ?? "proxy_command_failed"),
-          command.domainId,
-        ],
-      );
+    if (command.domainId && CERTIFICATE_COMMANDS.has(command.commandType)) {
+      if (input.succeeded) {
+        const expiresAt = input.metadata?.certificateExpiresAt
+          ? new Date(input.metadata.certificateExpiresAt)
+          : null;
+        const result = await recordDomainCertificateSuccess(connection, {
+          domainId: command.domainId,
+          certificateExpiresAt: expiresAt,
+          renewalWindowDays: env.CERTIFICATE_RENEWAL_DAYS,
+        });
+        if (!expiresAt)
+          logEvent("warn", "certificate.metadata_missing", fields);
+        else
+          logEvent("info", "certificate.issued", {
+            ...fields,
+            certificateExpiresAt: expiresAt.toISOString(),
+            renewed: result.renewed,
+            deferredByCertbot: result.deferred,
+          });
+      } else if (!input.cancelled) {
+        await recordDomainCertificateFailure(connection, {
+          domainId: command.domainId,
+          code: classifyCertificateFailureOutput(input.output),
+          message:
+            (input.output ?? "proxy_command_failed").slice(-4_000) ||
+            "proxy_command_failed",
+          commandId: command.id,
+          nodeId,
+          correlationId: command.correlationId,
+        });
+      }
     }
     if (
       command.teamId &&
@@ -607,34 +1045,11 @@ export async function completeAgentCommand(
         ],
       );
     }
-    if (
-      command.teamId &&
-      command.domainId &&
-      !input.succeeded &&
-      !input.cancelled &&
-      (command.commandType === "configure_proxy" ||
-        command.commandType === "renew_certificate")
-    ) {
-      await connection.execute(
-        `INSERT INTO notifications
-         (id,team_id,notification_type,severity,title,message,resource_type,resource_id)
-         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'certificate_failed','error',?,?,'domain',?)`,
-        [
-          randomUUID(),
-          command.teamId,
-          `Certificate operation failed for ${command.hostname ?? "domain"}`,
-          "The origin certificate could not be configured or renewed. Check the domain status for details.",
-          command.domainId,
-        ],
-      );
-    }
-    await connection.commit();
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
+  logEvent(input.succeeded || input.cancelled ? "info" : "warn", "agent.command.completed", {
+    ...fields,
+    status,
+  });
 
   if (
     input.succeeded &&
@@ -642,7 +1057,7 @@ export async function completeAgentCommand(
     command.teamId &&
     command.applicationId
   ) {
-    const [domains] = await database().query<
+    const [domains] = await dependencies.database().query<
       (RowDataPacket & {
         id: string;
         rootDomain: string;
@@ -663,21 +1078,17 @@ export async function completeAgentCommand(
           domain.rootDomain,
           domain.providerRecordId,
         );
-        await database().execute(
+        await dependencies.database().execute(
           `UPDATE domains SET provider_record_id=NULL,status='pending',proxy_status='pending',
-             certificate_renewed_at=NULL,certificate_expires_at=NULL,last_error=NULL WHERE id=UUID_TO_BIN(?)`,
+             certificate_renewed_at=NULL,certificate_expires_at=NULL,last_error=NULL,
+             certificate_error_code=NULL,certificate_failure_count=0,certificate_retry_at=NULL
+           WHERE id=UUID_TO_BIN(?)`,
           [domain.id],
         );
       } catch (error) {
-        await database().execute(
+        await dependencies.database().execute(
           "UPDATE domains SET status='error',last_error=? WHERE id=UUID_TO_BIN(?)",
-          [
-            (error instanceof Error
-              ? error.message
-              : "cloudflare_dns_delete_failed"
-            ).slice(0, 4000),
-            domain.id,
-          ],
+          [errorMessage(error).slice(0, 4000) || "cloudflare_dns_delete_failed", domain.id],
         );
       }
     }

@@ -1,63 +1,64 @@
 import type { RowDataPacket } from "mysql2";
 import { database } from "../../../core/database/mysql.js";
-import { decryptSecret, encryptSecret } from "../../security/secrets.js";
-import { refreshCloudflareAccessToken } from "./cloudflare-oauth.js";
+import { CloudflareIntegrationError } from "./cloudflare-errors.js";
+import { getCloudflareAccessToken } from "./cloudflare-token-refresh.js";
 
-type TokenSet = {
-  access_token: string;
-  refresh_token?: string;
-  expires_in?: number;
-  token_type: string;
-  scope?: string;
-};
 type ZoneConnection = RowDataPacket & {
   integrationId: string;
   zoneId: string;
-  credentials: Buffer;
-  tokenExpiresAt: Date | null;
+  authStatus: "connected" | "reauthorization_required";
 };
+
+export type CloudflareZoneConnection = {
+  integrationId: string;
+  zoneId: string;
+  authStatus: "connected" | "reauthorization_required";
+};
+
+/** Finds the connected zone for a root domain without touching Cloudflare. */
+export async function cloudflareZoneConnection(
+  teamId: string,
+  rootDomain: string,
+): Promise<CloudflareZoneConnection | null> {
+  const [rows] = await database().query<ZoneConnection[]>(
+    `SELECT BIN_TO_UUID(i.id) AS integrationId,r.external_resource_id AS zoneId,
+            i.auth_status AS authStatus
+     FROM integration_resources r JOIN integrations i ON i.id=r.integration_id
+     WHERE i.team_id=UUID_TO_BIN(?) AND i.provider='cloudflare' AND i.disconnected_at IS NULL
+       AND r.resource_type='zone' AND r.display_name=? AND r.enabled=TRUE
+     ORDER BY i.auth_status='connected' DESC,i.updated_at DESC LIMIT 1`,
+    [teamId, rootDomain],
+  );
+  const row = rows[0];
+  return row
+    ? {
+        integrationId: row.integrationId,
+        zoneId: row.zoneId,
+        authStatus: row.authStatus,
+      }
+    : null;
+}
 
 export async function cloudflareAccessForZone(
   teamId: string,
   rootDomain: string,
+  context: { correlationId?: string } = {},
 ) {
-  const [rows] = await database().query<ZoneConnection[]>(
-    `SELECT BIN_TO_UUID(i.id) AS integrationId,r.external_resource_id AS zoneId,
-            i.encrypted_credentials AS credentials,i.token_expires_at AS tokenExpiresAt
-     FROM integration_resources r JOIN integrations i ON i.id=r.integration_id
-     WHERE i.team_id=UUID_TO_BIN(?) AND i.provider='cloudflare' AND i.disconnected_at IS NULL
-       AND r.resource_type='zone' AND r.display_name=? AND r.enabled=TRUE LIMIT 1`,
-    [teamId, rootDomain],
-  );
-  const connection = rows[0];
-  if (!connection) throw new Error("cloudflare_zone_not_connected");
-  let tokens = JSON.parse(decryptSecret(connection.credentials)) as TokenSet;
-  if (
-    connection.tokenExpiresAt &&
-    connection.tokenExpiresAt.getTime() < Date.now() + 60_000
-  ) {
-    if (!tokens.refresh_token) throw new Error("cloudflare_connection_expired");
-    const refreshed = await refreshCloudflareAccessToken(tokens.refresh_token);
-    tokens = {
-      ...refreshed,
-      refresh_token: refreshed.refresh_token ?? tokens.refresh_token,
-    };
-    const expiresAt = refreshed.expires_in
-      ? new Date(Date.now() + refreshed.expires_in * 1000)
-      : null;
-    await database().execute(
-      "UPDATE integrations SET encrypted_credentials=?,token_expires_at=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=UUID_TO_BIN(?)",
-      [
-        encryptSecret(JSON.stringify(tokens)),
-        expiresAt,
-        connection.integrationId,
-      ],
+  const connection = await cloudflareZoneConnection(teamId, rootDomain);
+  if (!connection)
+    throw new CloudflareIntegrationError(
+      "zone_not_connected",
+      "cloudflare_zone_not_connected",
+      "cloudflare_zone_not_connected",
     );
-  }
+  const accessToken = await getCloudflareAccessToken(
+    connection.integrationId,
+    context,
+  );
   return {
     integrationId: connection.integrationId,
     zoneId: connection.zoneId,
-    accessToken: tokens.access_token,
+    accessToken,
   };
 }
 
@@ -75,16 +76,29 @@ async function cloudflareRequest<T>(
     },
     signal: AbortSignal.timeout(20_000),
   });
-  const payload = (await response.json()) as {
-    success: boolean;
+  let payload: {
+    success?: boolean;
     result?: T;
     errors?: { code: number; message: string }[];
-  };
-  if (!response.ok || !payload.success)
-    throw new Error(
+  } = {};
+  try {
+    payload = (await response.json()) as typeof payload;
+  } catch {
+    // Non-JSON (for example an upstream error page); use the status below.
+  }
+  if (!response.ok || !payload.success) {
+    const message =
       payload.errors?.[0]?.message ??
-        `Cloudflare API failed with status ${response.status}`,
+      `Cloudflare API failed with status ${response.status}`;
+    throw new CloudflareIntegrationError(
+      // API failures surface to the user (domain last_error) and are retried
+      // with backoff; they never mark the OAuth grant as revoked.
+      "temporary",
+      `cloudflare_api_${response.status}`,
+      message.slice(0, 500),
+      { status: response.status },
     );
+  }
   return payload.result as T;
 }
 
