@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.6 — 2026-12-04
+
+- Delete an application's domains when its delete command succeeds: remove the Cloudflare record and the domain row so the hostname can be claimed again. Domains still linked to a live application are kept, and a failed DNS removal leaves the domain in the error state.
+
 ## 1.3.5 — 2026-12-04
 
 - Set the runtime version constant and read it in the readiness test; the 1.3.3 and 1.3.4 release builds were blocked before signing or deployment.

@@ -1068,40 +1068,61 @@ export async function completeAgentCommand(
     command.teamId &&
     command.applicationId
   ) {
-    const [domains] = await dependencies.database().query<
-      (RowDataPacket & {
-        id: string;
-        rootDomain: string;
-        providerRecordId: string | null;
-      })[]
-    >(
-      `SELECT BIN_TO_UUID(d.id) AS id,d.root_domain AS rootDomain,
-              d.provider_record_id AS providerRecordId
-       FROM application_domains ad JOIN domains d ON d.id=ad.domain_id
-       WHERE ad.application_id=UUID_TO_BIN(?)`,
-      [command.applicationId],
+    await removeDeletedApplicationDomains(
+      dependencies.database(),
+      command.teamId,
+      command.applicationId,
     );
-    for (const domain of domains) {
-      if (!domain.providerRecordId) continue;
-      try {
-        await removeCloudflareRecord(
-          command.teamId,
-          domain.rootDomain,
-          domain.providerRecordId,
-        );
-        await dependencies.database().execute(
-          `UPDATE domains SET provider_record_id=NULL,status='pending',proxy_status='pending',
-             certificate_renewed_at=NULL,certificate_expires_at=NULL,last_error=NULL,
-             certificate_error_code=NULL,certificate_failure_count=0,certificate_retry_at=NULL
-           WHERE id=UUID_TO_BIN(?)`,
-          [domain.id],
-        );
-      } catch (error) {
-        await dependencies.database().execute(
-          "UPDATE domains SET status='error',last_error=? WHERE id=UUID_TO_BIN(?)",
-          [errorMessage(error).slice(0, 4000) || "cloudflare_dns_delete_failed", domain.id],
-        );
-      }
+  }
+}
+
+// Hostnames belong to the application that claimed them: once its delete
+// command succeeds, remove the Cloudflare record and the domain row so the
+// hostname disappears from Domains and can be claimed again. A domain still
+// linked to a live application is left alone, and one whose DNS record could
+// not be removed is kept in the error state so the record is not orphaned.
+export async function removeDeletedApplicationDomains(
+  db: Pool,
+  teamId: string,
+  applicationId: string,
+  removeRecord: typeof removeCloudflareRecord = removeCloudflareRecord,
+) {
+  const [domains] = await db.query<
+    (RowDataPacket & {
+      id: string;
+      rootDomain: string;
+      providerRecordId: string | null;
+    })[]
+  >(
+    `SELECT BIN_TO_UUID(d.id) AS id,d.root_domain AS rootDomain,
+            d.provider_record_id AS providerRecordId
+     FROM application_domains ad JOIN domains d ON d.id=ad.domain_id
+     WHERE ad.application_id=UUID_TO_BIN(?)
+       AND NOT EXISTS (
+         SELECT 1 FROM application_domains other
+         JOIN applications a ON a.id=other.application_id
+         WHERE other.domain_id=d.id AND other.application_id<>ad.application_id
+           AND a.deleted_at IS NULL
+       )`,
+    [applicationId],
+  );
+  for (const domain of domains) {
+    try {
+      if (domain.providerRecordId)
+        await removeRecord(teamId, domain.rootDomain, domain.providerRecordId);
+    } catch (error) {
+      await db.execute(
+        "UPDATE domains SET status='error',last_error=? WHERE id=UUID_TO_BIN(?)",
+        [errorMessage(error).slice(0, 4000) || "cloudflare_dns_delete_failed", domain.id],
+      );
+      continue;
     }
+    await inTransaction(db, async (connection) => {
+      await connection.execute(
+        "UPDATE applications SET domain_id=NULL WHERE domain_id=UUID_TO_BIN(?) AND deleted_at IS NOT NULL",
+        [domain.id],
+      );
+      await connection.execute("DELETE FROM domains WHERE id=UUID_TO_BIN(?)", [domain.id]);
+    });
   }
 }
