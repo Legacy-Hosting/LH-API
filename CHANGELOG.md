@@ -1,7 +1,8 @@
 # Changelog
 
-## 1.3.3 — 2026-12-04
+## 1.3.4 — 2026-12-04
 
+- Set the runtime version constant; the 1.3.3 release build was blocked before signing or deployment.
 - Fix application creation failing with "name or hostname already in use": port allocation now counts soft-deleted applications that still hold a port, and ports are released when a delete command succeeds.
 - Report node port collisions as `node_port_conflict` and log the underlying unique-key error.
 - Include the unreleased Cloudflare OAuth refresh, agent command queue and certificate renewal reliability changes (migration 030).
