@@ -185,6 +185,25 @@ test("agent command queue on MySQL", { skip: !enabled }, async (t) => {
     }
   });
 
+  await t.test("a deploy waits until the application's proxy and certificate command is done", async () => {
+    const ids = await createFixture();
+    try {
+      const deployId = randomUUID();
+      await database().execute(
+        `INSERT INTO node_commands (id,node_id,application_id,command_type,payload,created_at)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'deploy',JSON_OBJECT(),CURRENT_TIMESTAMP(3)-INTERVAL 5 SECOND)`,
+        [deployId, ids.node, ids.application],
+      );
+      const proxyId = await queueCertificate(ids);
+      const claimed = await claimAgentCommand(ids.node, dependencies());
+      assert.equal(claimed?.id, proxyId);
+      assert.equal(await claimAgentCommand(ids.node, dependencies()), null);
+      assert.equal((await command(deployId)).status, "queued");
+    } finally {
+      await cleanup(ids);
+    }
+  });
+
   await t.test("two concurrent claims never hand out the same command", async () => {
     const ids = await createFixture();
     try {

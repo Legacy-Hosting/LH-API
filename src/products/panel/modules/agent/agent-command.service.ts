@@ -414,6 +414,14 @@ async function leaseNextCommand(
        )
        WHERE c.node_id=UUID_TO_BIN(?) AND c.status='queued' AND c.attempts<?
          AND (c.available_at IS NULL OR c.available_at<=CURRENT_TIMESTAMP(3))
+         AND NOT (
+           c.command_type='deploy' AND EXISTS (
+             SELECT 1 FROM node_commands proxy
+             WHERE proxy.application_id=c.application_id
+               AND proxy.command_type='configure_proxy'
+               AND proxy.status IN ('queued','leased')
+           )
+         )
        ORDER BY c.created_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED`,
       [nodeId, MAX_DELIVERY_ATTEMPTS],
     );

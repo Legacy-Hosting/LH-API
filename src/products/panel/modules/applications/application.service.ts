@@ -1052,9 +1052,13 @@ export async function createApplication(
         `INSERT INTO deployments (id,application_id,source,status) VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'manual','queued')`,
         [deploymentId, applicationId],
       );
+      // Held back until the hostname's DNS record and proxy command exist,
+      // so the agent never builds the site before its certificate is issued.
+      // The hold lapses on its own if this request dies before releasing it.
       await connection.execute(
-        `INSERT INTO node_commands (id,node_id,application_id,deployment_id,command_type,payload)
-         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'deploy',?)`,
+        `INSERT INTO node_commands (id,node_id,application_id,deployment_id,command_type,payload,available_at)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'deploy',?,
+                 IF(?,CURRENT_TIMESTAMP(3)+INTERVAL 10 MINUTE,NULL))`,
         [
           randomUUID(),
           node.id,
@@ -1065,6 +1069,7 @@ export async function createApplication(
             commitSha: null,
             previousApplicationStatus: "pending",
           }),
+          domains.size > 0,
         ],
       );
     }
@@ -1158,6 +1163,14 @@ export async function createApplication(
         proxyError = message;
       }
     }
+  }
+
+  if (deploymentId && domains.size > 0) {
+    await database().execute(
+      `UPDATE node_commands SET available_at=NULL
+       WHERE deployment_id=UUID_TO_BIN(?) AND command_type='deploy' AND status='queued'`,
+      [deploymentId],
+    );
   }
 
   return {

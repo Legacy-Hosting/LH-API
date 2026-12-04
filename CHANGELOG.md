@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.7 — 2026-12-04
+
+- Hold a deploy while its application still has a queued or running proxy/certificate command, so a new application is not built before its hostname has a certificate. The first deploy of a new application is also held until its DNS record and proxy command are queued (the hold lapses after 10 minutes as a safety net).
+
 ## 1.3.6 — 2026-12-04
 
 - Delete an application's domains when its delete command succeeds: remove the Cloudflare record and the domain row so the hostname can be claimed again. Domains still linked to a live application are kept, and a failed DNS removal leaves the domain in the error state.
