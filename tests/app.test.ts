@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.js";
 import { closeDatabase } from "../src/core/database/mysql.js";
 import { createCsrfToken } from "../src/shared/security/csrf.js";
+import { API_VERSION } from "../src/version.js";
 
 let app: FastifyInstance;
 
@@ -46,7 +47,7 @@ test("readiness returns 503 when the database dependency is unavailable", async 
     assert.deepEqual(response.json(), {
       status: "degraded",
       database: "unavailable",
-      version: "1.3.2",
+      version: API_VERSION,
     });
   } finally {
     await degradedApp.close();
