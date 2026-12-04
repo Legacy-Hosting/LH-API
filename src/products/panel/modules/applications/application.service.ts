@@ -336,17 +336,18 @@ export async function updateApplication(
         domainConfigurations.push({ ...existing, routes: [] });
     }
 
+    // Soft-deleted rows keep their port until the delete command releases it,
+    // and the (node_id, internal_port) unique keys still cover them.
     const [usedPortRows] = await connection.query<
       (RowDataPacket & { internalPort: number })[]
     >(
       `SELECT a.internal_port AS internalPort FROM applications a
        WHERE a.node_id=UUID_TO_BIN(?) AND a.id<>UUID_TO_BIN(?)
-         AND a.deleted_at IS NULL AND a.internal_port IS NOT NULL
+         AND a.internal_port IS NOT NULL
        UNION
        SELECT p.internal_port AS internalPort FROM application_processes p
-       JOIN applications a ON a.id=p.application_id
        WHERE p.node_id=UUID_TO_BIN(?) AND p.application_id<>UUID_TO_BIN(?)
-         AND a.deleted_at IS NULL AND p.internal_port IS NOT NULL`,
+         AND p.internal_port IS NOT NULL`,
       [application.nodeId, applicationId, application.nodeId, applicationId],
     );
     const usedPorts = new Set(usedPortRows.map((row) => Number(row.internalPort)));
@@ -907,15 +908,16 @@ export async function createApplication(
       [node.id],
     );
     if (!lockedNodes[0]) throw new Error("node_not_found");
+    // Soft-deleted rows keep their port until the delete command releases it,
+    // and the (node_id, internal_port) unique keys still cover them.
     const [usedPorts] = await connection.query<
       (RowDataPacket & { internalPort: number })[]
     >(
       `SELECT internal_port AS internalPort FROM applications
-       WHERE node_id=UUID_TO_BIN(?) AND deleted_at IS NULL AND internal_port IS NOT NULL
+       WHERE node_id=UUID_TO_BIN(?) AND internal_port IS NOT NULL
        UNION
        SELECT p.internal_port AS internalPort FROM application_processes p
-       JOIN applications a ON a.id=p.application_id
-       WHERE p.node_id=UUID_TO_BIN(?) AND a.deleted_at IS NULL AND p.internal_port IS NOT NULL`,
+       WHERE p.node_id=UUID_TO_BIN(?) AND p.internal_port IS NOT NULL`,
       [node.id, node.id],
     );
     const allocatedPorts = allocateApplicationPorts(

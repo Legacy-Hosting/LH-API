@@ -967,6 +967,17 @@ export async function completeAgentCommand(
           command.applicationId,
         ],
       );
+      if (input.succeeded && successStatus === "deleted") {
+        await connection.execute(
+          "UPDATE applications SET internal_port=NULL WHERE id=UUID_TO_BIN(?) AND deleted_at IS NOT NULL",
+          [command.applicationId],
+        );
+        await connection.execute(
+          `UPDATE application_processes p JOIN applications a ON a.id=p.application_id
+           SET p.internal_port=NULL WHERE p.application_id=UUID_TO_BIN(?) AND a.deleted_at IS NOT NULL`,
+          [command.applicationId],
+        );
+      }
     }
     if (command.deploymentId) {
       await connection.execute(

@@ -61,6 +61,23 @@ function canMutate(role: string) {
   return role === "owner" || role === "administrator" || role === "developer";
 }
 
+
+// Only name and hostname collisions are the customer's to fix; a port or
+// process-name collision on the node is an allocation fault on our side.
+export function duplicateEntryError(error: unknown) {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("code" in error) ||
+    error.code !== "ER_DUP_ENTRY"
+  )
+    return null;
+  const detail = "sqlMessage" in error ? String(error.sqlMessage) : "";
+  return /uq_application_node_port|uq_process_node_port/.test(detail)
+    ? "node_port_conflict"
+    : "application_or_domain_exists";
+}
+
 export const applicationRoutes: FastifyPluginAsync = async (app) => {
   app.get("/applications", async (request) => {
     const team = teamFrom(request);
@@ -133,14 +150,11 @@ export const applicationRoutes: FastifyPluginAsync = async (app) => {
           .send({ error: error.code, message: error.message });
       const message =
         error instanceof Error ? error.message : "application_creation_failed";
-      const conflict =
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "ER_DUP_ENTRY";
+      const conflict = duplicateEntryError(error);
+      if (conflict) request.log.warn({ err: error }, "application write hit a unique key");
       return reply
         .status(conflict ? 409 : 400)
-        .send({ error: conflict ? "application_or_domain_exists" : message });
+        .send({ error: conflict ?? message });
     }
   });
 
@@ -177,14 +191,11 @@ export const applicationRoutes: FastifyPluginAsync = async (app) => {
         return reply.status(404).send({ error: message });
       if (message === "application_or_domain_exists")
         return reply.status(409).send({ error: message });
-      const conflict =
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "ER_DUP_ENTRY";
+      const conflict = duplicateEntryError(error);
+      if (conflict) request.log.warn({ err: error }, "application write hit a unique key");
       return reply
         .status(conflict ? 409 : 400)
-        .send({ error: conflict ? "application_or_domain_exists" : message });
+        .send({ error: conflict ?? message });
     }
   });
 
