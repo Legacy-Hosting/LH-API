@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.3 — 2026-12-04
+
+- Fix application creation failing with "name or hostname already in use": port allocation now counts soft-deleted applications that still hold a port, and ports are released when a delete command succeeds.
+- Report node port collisions as `node_port_conflict` and log the underlying unique-key error.
+- Include the unreleased Cloudflare OAuth refresh, agent command queue and certificate renewal reliability changes (migration 030).
+- Update zod to 4.6.7 (GHSA-mrhx-c7xc-m3w5).
+
 ## 1.3.2 — 2026-10-06
 
 - Allow application edits to add public Web/API processes with separate hostnames in workspace-connected Cloudflare zones.
