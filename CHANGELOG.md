@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.8 — 2026-12-12
+
+- Allow `dotnet` as the executable for application processes and for install, build and check commands, so .NET applications can be deployed.
+
 ## 1.3.7 — 2026-12-04
 
 - Hold a deploy while its application still has a queued or running proxy/certificate command, so a new application is not built before its hostname has a certificate. The first deploy of a new application is also held until its DNS record and proxy command are queued (the hold lapses after 10 minutes as a safety net).

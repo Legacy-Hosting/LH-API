@@ -35,7 +35,7 @@ const applicationProcessFields = {
       "Working directory must stay inside the repository",
     )
     .default("."),
-  executable: z.enum(["npm", "pnpm", "yarn", "bun", "node"]),
+  executable: z.enum(["npm", "pnpm", "yarn", "bun", "node", "dotnet"]),
   args: z.array(z.string().min(1).max(500)).max(30),
   primary: z.boolean().default(false),
   public: z.boolean().default(false),
@@ -183,7 +183,7 @@ function validateProcesses(
 }
 
 const runtimeCommand = z.object({
-  command: z.enum(["npm", "pnpm", "yarn", "bun", "node"]),
+  command: z.enum(["npm", "pnpm", "yarn", "bun", "node", "dotnet"]),
   args: z.array(z.string().min(1).max(500)).max(30),
 });
 

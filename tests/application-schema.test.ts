@@ -181,3 +181,35 @@ test("persistent file writes require a safe configured-style path and bounded co
     false,
   );
 });
+
+test(".NET applications can use dotnet for install, build, and the process", () => {
+  const parsed = createApplicationSchema.safeParse({
+    ...base,
+    installCommand: {
+      command: "dotnet",
+      args: ["restore", "src/Legacy.Api/Legacy.Api.csproj"],
+    },
+    buildCommand: {
+      command: "dotnet",
+      args: ["publish", "src/Legacy.Api/Legacy.Api.csproj", "-c", "Release", "-o", ".build/app", "--no-restore"],
+    },
+    processes: [
+      {
+        ...web,
+        workingDirectory: ".",
+        executable: "dotnet",
+        args: [".build/app/Legacy.Api.dll"],
+        healthPath: "/health",
+        portVariable: "ASPNETCORE_HTTP_PORTS",
+      },
+    ],
+  });
+  assert.equal(parsed.success, true, parsed.success ? "" : parsed.error.message);
+  assert.equal(
+    createApplicationSchema.safeParse({
+      ...base,
+      processes: [{ ...web, executable: "bash", args: ["-c", "id"] }],
+    }).success,
+    false,
+  );
+});

@@ -21,7 +21,7 @@ type PackageManifest = {
   devDependencies?: Record<string, string>;
 };
 type RuntimeCommand = {
-  command: "npm" | "pnpm" | "yarn" | "bun" | "node";
+  command: "npm" | "pnpm" | "yarn" | "bun" | "node" | "dotnet";
   args: string[];
 };
 type RepositoryInspectionOptions = {
