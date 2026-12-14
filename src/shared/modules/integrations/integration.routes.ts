@@ -66,6 +66,10 @@ function userFrom(request: FastifyRequest) {
   return (request as FastifyRequest & { sessionUser: SessionUser }).sessionUser;
 }
 
+function isPlatformAdmin(user: SessionUser) {
+  return user.isPlatformAdmin && !user.supportUserId;
+}
+
 function canManageIntegrations(role: string) {
   return role === "owner" || role === "administrator";
 }
@@ -659,6 +663,9 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
     { preHandler: [requireSession, requireTeam] },
     async (request) => {
       const team = teamFrom(request);
+      // The DigitalOcean account is Legacy Hosting's own, managed by platform admins.
+      if (!isPlatformAdmin(userFrom(request)))
+        return { data: [], meta: { team, configured: false, available: false } };
       const [connections] = await database().query<
         (RowDataPacket & {
           id: string;
@@ -686,7 +693,7 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
           reauthorizationRequired:
             connection.authStatus === "reauthorization_required",
         })),
-        meta: { team, configured: digitalOceanConfigured() },
+        meta: { team, configured: digitalOceanConfigured(), available: true },
       };
     },
   );
@@ -704,6 +711,8 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
       const user = userFrom(request);
       if (user.supportUserId)
         return reply.status(403).send({ error: "support_action_not_allowed" });
+      if (!isPlatformAdmin(user))
+        return reply.status(403).send({ error: "platform_admin_required" });
       if (!digitalOceanConfigured())
         return reply.status(503).send({
           error: "digitalocean_not_configured",
@@ -851,6 +860,8 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
       const team = teamFrom(request);
       if (!canManageIntegrations(team.role))
         return reply.status(403).send({ error: "team_admin_required" });
+      if (!isPlatformAdmin(userFrom(request)))
+        return reply.status(403).send({ error: "platform_admin_required" });
       const [rows] = await database().query<
         (RowDataPacket & { encryptedCredentials: Buffer })[]
       >(

@@ -74,6 +74,20 @@ function canAdminister(role: string) {
   return role === "owner" || role === "administrator";
 }
 
+/** Clusters and the DigitalOcean account belong to Legacy Hosting's platform admins. */
+function requirePlatformAdmin(request: FastifyRequest, reply: FastifyReply) {
+  const user = userFrom(request);
+  if (!user.isPlatformAdmin || user.supportUserId) {
+    void reply.status(403).send({ error: "platform_admin_required" });
+    return false;
+  }
+  if (!canAdminister(teamFrom(request).role)) {
+    void reply.status(403).send({ error: "team_admin_required" });
+    return false;
+  }
+  return true;
+}
+
 function actor(request: FastifyRequest) {
   const team = teamFrom(request);
   return { teamId: team.id, userId: effectiveUserId(userFrom(request)) };
@@ -227,8 +241,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
   app.post("/database-clusters", async (request, reply) => {
     const body = registerBody.safeParse(request.body);
     if (!body.success) return validationError(reply, body.error);
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       return reply.status(201).send({
         data: await registerCluster(actor(request), body.data.integrationId, body.data.externalClusterId),
@@ -241,8 +254,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
   app.delete("/database-clusters/:id", async (request, reply) => {
     const params = idParams.safeParse(request.params);
     if (!params.success) return reply.status(400).send({ error: "validation_error" });
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       await unregisterCluster(actor(request), params.data.id);
       return reply.status(204).send();
@@ -256,11 +268,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
     const body = sharingBody.safeParse(request.body);
     if (!params.success || !body.success)
       return reply.status(400).send({ error: "validation_error" });
-    const user = userFrom(request);
-    if (!user.isPlatformAdmin || user.supportUserId)
-      return reply.status(403).send({ error: "platform_admin_required" });
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       await setClusterSharing(actor(request), params.data.id, body.data.shared);
       return { data: { shared: body.data.shared } };
@@ -272,8 +280,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
   /* DigitalOcean account management */
 
   app.get("/digitalocean/resources", async (request, reply) => {
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     reply.header("Cache-Control", "no-store");
     return { data: await listDigitalOceanResources(teamFrom(request).id) };
   });
@@ -281,8 +288,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
   app.get("/digitalocean/:integrationId/database-options", async (request, reply) => {
     const params = integrationParams.safeParse(request.params);
     if (!params.success) return reply.status(400).send({ error: "validation_error" });
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       return {
         data: await digitalOceanDatabaseOptions(teamFrom(request).id, params.data.integrationId),
@@ -297,10 +303,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
     const body = createClusterBody.safeParse(request.body);
     if (!params.success) return reply.status(400).send({ error: "validation_error" });
     if (!body.success) return validationError(reply, body.error);
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
-    if (userFrom(request).supportUserId)
-      return reply.status(403).send({ error: "support_action_not_allowed" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       return reply.status(201).send({
         data: await createDigitalOceanCluster(actor(request), params.data.integrationId, body.data),
@@ -313,10 +316,7 @@ export const databaseRoutes: FastifyPluginAsync = async (app) => {
   app.delete("/digitalocean/:integrationId/clusters/:clusterId", async (request, reply) => {
     const params = doClusterParams.safeParse(request.params);
     if (!params.success) return reply.status(400).send({ error: "validation_error" });
-    if (!canAdminister(teamFrom(request).role))
-      return reply.status(403).send({ error: "team_admin_required" });
-    if (userFrom(request).supportUserId)
-      return reply.status(403).send({ error: "support_action_not_allowed" });
+    if (!requirePlatformAdmin(request, reply)) return reply;
     try {
       await deleteDigitalOceanCluster(actor(request), params.data.integrationId, params.data.clusterId);
       return reply.status(204).send();

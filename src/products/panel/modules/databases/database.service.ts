@@ -250,10 +250,10 @@ export async function registerCluster(
   const id = randomUUID();
   await database().execute(
     `INSERT INTO database_clusters
-     (id,team_id,integration_id,external_cluster_id,name,engine,region,host,port,encrypted_ca)
-     VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,?,?,?,?,?,?)
+     (id,team_id,integration_id,external_cluster_id,name,engine,region,host,port,encrypted_ca,shared_with_customers)
+     VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,?,?,?,?,?,?,TRUE)
      ON DUPLICATE KEY UPDATE name=VALUES(name),region=VALUES(region),host=VALUES(host),
-       port=VALUES(port),encrypted_ca=VALUES(encrypted_ca),deleted_at=NULL`,
+       port=VALUES(port),encrypted_ca=VALUES(encrypted_ca),shared_with_customers=TRUE,deleted_at=NULL`,
     [
       id,
       actor.teamId,

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1 — 2026-12-14
+
+- The DigitalOcean connection, cluster management and cluster registration are for platform admins only. Clusters added to the panel are offered to every workspace for new databases.
+
 ## 1.4.0 — 2026-12-14
 
 - Connect DigitalOcean through OAuth (Settings → Integrations). Tokens are encrypted, refreshed before expiry under a row lock, and revoked on disconnect.
