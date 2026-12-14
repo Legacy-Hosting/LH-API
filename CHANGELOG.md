@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.5 — 2026-12-14
+
+- Fix push auto-deploy for repositories that also have an org or repository webhook: GitHub sends both copies with the same delivery id, and when the copy without an installation id arrived first the GitHub App copy was dropped as a duplicate. The App copy now takes over that row and queues the deploys, without forwarding the push to Hub twice.
+
 ## 1.4.4 — 2026-12-14
 
 - Fix new database users being denied access to their own database on DigitalOcean MySQL 8.4: with `partial_revokes` on, database names in grants are literal, so the name is no longer escaped there.

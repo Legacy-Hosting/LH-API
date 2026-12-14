@@ -1,6 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
-import type { RowDataPacket } from "mysql2";
+import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { z } from "zod";
 import { env } from "../../../core/config/env.js";
 import { database } from "../../../core/database/mysql.js";
@@ -172,6 +172,7 @@ export const githubWebhookRoutes: FastifyPluginAsync = async (app) => {
       : null;
     const connection = await database().getConnection();
     let duplicate = false;
+    let claimedExisting = false;
     try {
       await connection.beginTransaction();
       try {
@@ -185,8 +186,23 @@ export const githubWebhookRoutes: FastifyPluginAsync = async (app) => {
           typeof error === "object" && error !== null && "code" in error &&
           error.code === "ER_DUP_ENTRY"
         ) {
-          duplicate = true;
-          await connection.rollback();
+          // A push to a repository that has both an org/repo webhook and the GitHub App installed is
+          // delivered twice with the same X-GitHub-Delivery id. Only the App copy carries the
+          // installation id needed to match applications, so let it claim a row that the
+          // installation-less copy stored first instead of dropping it as a duplicate.
+          const [claimed] = installationId === null
+            ? [{ affectedRows: 0 }]
+            : await connection.execute<ResultSetHeader>(
+              `UPDATE github_webhook_deliveries SET installation_id=?,payload=?,processed_at=NULL
+               WHERE delivery_id=? AND installation_id IS NULL`,
+              [installationId, JSON.stringify(body), delivery],
+            );
+          if (claimed.affectedRows === 0) {
+            duplicate = true;
+            await connection.rollback();
+          } else {
+            claimedExisting = true;
+          }
         } else {
           throw error;
         }
@@ -235,7 +251,13 @@ export const githubWebhookRoutes: FastifyPluginAsync = async (app) => {
           [delivery],
         );
         await connection.commit();
-        if (push?.success) {
+        const [forwarded] = claimedExisting
+          ? await connection.query<DeliveryRow[]>(
+            "SELECT hub_forwarded_at AS hubForwardedAt FROM github_webhook_deliveries WHERE delivery_id=? LIMIT 1",
+            [delivery],
+          )
+          : [[]];
+        if (push?.success && !forwarded[0]?.hubForwardedAt) {
           try {
             await forwardPushToHub(delivery, push.data);
           } catch (error) {
