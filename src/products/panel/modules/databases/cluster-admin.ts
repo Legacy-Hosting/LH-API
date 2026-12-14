@@ -42,6 +42,77 @@ async function adminConnection(access: ClusterAdminAccess) {
   }
 }
 
+async function literalGrantNames(connection: Connection) {
+  const [rows] = await connection.query<RowDataPacket[]>(
+    "SELECT @@GLOBAL.partial_revokes AS partialRevokes",
+  );
+  return Number(rows[0]?.partialRevokes) === 1;
+}
+
+/** Connects as the new user to prove it can reach and use its database. */
+async function probeUserAccess(
+  access: ClusterAdminAccess,
+  input: { databaseName: string; username: string; password: string },
+) {
+  let connection: Connection | undefined;
+  try {
+    connection = await mysql.createConnection({
+      host: access.host,
+      port: access.port,
+      user: input.username,
+      password: input.password,
+      database: input.databaseName,
+      ssl: access.caPem
+        ? { ca: access.caPem, rejectUnauthorized: true }
+        : { rejectUnauthorized: true },
+      connectTimeout: 10_000,
+    });
+    await connection.query(
+      "CREATE TABLE lh_access_probe (id INT PRIMARY KEY)",
+    );
+    await connection.query("DROP TABLE lh_access_probe");
+  } catch (error) {
+    throw new ClusterAdminError(
+      "database_access_check_failed",
+      `The new database user could not use its database (${error instanceof Error ? error.message.slice(0, 200) : "unknown error"}), so it was removed.`,
+    );
+  } finally {
+    await connection?.end().catch(() => undefined);
+  }
+}
+
+/** Grants the user its own database only, replacing any earlier grant. */
+export async function grantOwnDatabase(
+  access: ClusterAdminAccess,
+  input: { databaseName: string; username: string },
+) {
+  const connection = await adminConnection(access);
+  try {
+    const literal = await literalGrantNames(connection);
+    for (const grant of await grantsFor(connection, input.username)) {
+      const match = grant.match(/^GRANT .+ ON ([`"])(.+?)\1\.\* TO /i);
+      if (match && match[2] !== grantDatabasePattern(input.databaseName, literal))
+        await connection.query("REVOKE ALL PRIVILEGES ON ??.* FROM ?@'%'", [
+          match[2],
+          input.username,
+        ]);
+    }
+    await connection.query("GRANT ALL PRIVILEGES ON ??.* TO ?@'%'", [
+      grantDatabasePattern(input.databaseName, literal),
+      input.username,
+    ]);
+    const grants = await grantsFor(connection, input.username);
+    if (!grantsAreIsolated(grants, input.databaseName, literal))
+      throw new ClusterAdminError(
+        "database_isolation_failed",
+        "The database user has access beyond its own database.",
+      );
+    return grants;
+  } finally {
+    await connection.end().catch(() => undefined);
+  }
+}
+
 async function grantsFor(connection: Connection, username: string) {
   const [rows] = await connection.query<RowDataPacket[]>(
     "SHOW GRANTS FOR ?@'%'",
@@ -72,16 +143,18 @@ export async function createIsolatedDatabase(
       input.password,
     ]);
     createdUser = true;
+    const literal = await literalGrantNames(connection);
     await connection.query("GRANT ALL PRIVILEGES ON ??.* TO ?@'%'", [
-      grantDatabasePattern(input.databaseName),
+      grantDatabasePattern(input.databaseName, literal),
       input.username,
     ]);
     const grants = await grantsFor(connection, input.username);
-    if (!grantsAreIsolated(grants, input.databaseName))
+    if (!grantsAreIsolated(grants, input.databaseName, literal))
       throw new ClusterAdminError(
         "database_isolation_failed",
         "The new database user got broader access than its own database, so it was removed.",
       );
+    await probeUserAccess(access, input);
   } catch (error) {
     if (createdUser)
       await connection

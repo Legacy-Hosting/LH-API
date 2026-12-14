@@ -152,9 +152,12 @@ export function generatedDatabasePassword() {
 
 /**
  * `_` and `%` are wildcards in GRANT database names, so `a_b` would also match
- * `axb`. Grants always use the escaped form.
+ * `axb`, and the escaped form is used. With `partial_revokes` on (DigitalOcean
+ * MySQL 8.4) names are literal, so escaping would grant a database named
+ * `a\_b` instead.
  */
-export function grantDatabasePattern(databaseName: string) {
+export function grantDatabasePattern(databaseName: string, literalNames = false) {
+  if (literalNames) return databaseName;
   return databaseName.replace(/[_%]/g, (character) => `\\${character}`);
 }
 
@@ -163,9 +166,13 @@ function escapeRegExp(value: string) {
 }
 
 /** True when SHOW GRANTS output gives the user nothing beyond its own database. */
-export function grantsAreIsolated(grants: string[], databaseName: string) {
+export function grantsAreIsolated(
+  grants: string[],
+  databaseName: string,
+  literalNames = false,
+) {
   // Identifiers are quoted with backticks, or double quotes under ANSI_QUOTES.
-  const name = escapeRegExp(grantDatabasePattern(databaseName));
+  const name = escapeRegExp(grantDatabasePattern(databaseName, literalNames));
   const own = new RegExp(
     `^GRANT [A-Z ,_]+ ON (?:\`${name}\`|"${name}")\\.\\* TO `,
     "i",

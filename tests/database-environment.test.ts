@@ -121,6 +121,24 @@ test("grants escape wildcards and isolation check rejects global grants", () => 
     ),
     true,
   );
+  // With partial_revokes on, names are literal and must not be escaped.
+  assert.equal(grantDatabasePattern("my_db_abc", true), "my_db_abc");
+  assert.equal(
+    grantsAreIsolated(
+      ['GRANT ALL PRIVILEGES ON "my_db_abc".* TO "u_my_abc"@"%"'],
+      "my_db_abc",
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    grantsAreIsolated(
+      ['GRANT ALL PRIVILEGES ON "my\\_db\\_abc".* TO "u_my_abc"@"%"'],
+      "my_db_abc",
+      true,
+    ),
+    false,
+  );
   // An unescaped grant would also match other databases.
   assert.equal(
     grantsAreIsolated([`GRANT ALL PRIVILEGES ON \`my_db_abc\`.* TO ${user}`], "my_db_abc"),
