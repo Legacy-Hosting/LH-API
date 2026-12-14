@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3 — 2026-12-14
+
+- Fix the GitHub App install return: GitHub sends the user back to the callback without our state after installing the App or changing its repository access, which failed with `invalid_github_callback`. The API now sends the user to Settings → Integrations, where the panel finishes the connection with a fresh authorization.
+
 ## 1.4.2 — 2026-12-14
 
 - Fix database creation on DigitalOcean clusters: the grant check now reads identifiers quoted with double quotes (the clusters run with `ANSI_QUOTES`), so a correctly isolated user is no longer rejected.

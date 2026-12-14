@@ -149,3 +149,21 @@ test("oversized request bodies are rejected", async () => {
   });
   assert.equal(response.statusCode, 413);
 });
+
+test("a GitHub App install return without state goes back to the panel", async () => {
+  const response = await app.inject({
+    method: "GET",
+    url: "/api/v1/integrations/github/callback?code=abc123&installation_id=192927751&setup_action=install",
+  });
+  assert.equal(response.statusCode, 302);
+  const location = new URL(response.headers.location as string);
+  assert.equal(location.pathname, "/settings/integrations");
+  assert.equal(location.searchParams.get("integration"), "github_installed");
+
+  const invalid = await app.inject({
+    method: "GET",
+    url: "/api/v1/integrations/github/callback?code=abc123",
+  });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.json().error, "invalid_github_callback");
+});

@@ -60,6 +60,14 @@ const callbackQuery = z.object({
   state: z.string().min(20),
   error: z.string().optional(),
 });
+// GitHub sends the user back here without our state after they install the App
+// or change its repository access on github.com (setup_action=install|update).
+// That return proves nothing about the user or workspace, so the code in it is
+// never exchanged: the panel starts a fresh, state-protected authorization.
+const githubSetupQuery = z.object({
+  installation_id: z.string().regex(/^\d+$/),
+  setup_action: z.enum(["install", "update", "request"]).optional(),
+});
 const integrationParams = z.object({ integrationId: z.string().uuid() });
 
 function userFrom(request: FastifyRequest) {
@@ -297,8 +305,20 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
 
   app.get("/github/callback", async (request, reply) => {
     const query = callbackQuery.safeParse(request.query);
-    if (!query.success)
+    if (!query.success) {
+      const setup = githubSetupQuery.safeParse(request.query);
+      if (setup.success) {
+        const redirect = new URL("/settings/integrations", env.PANEL_ORIGIN);
+        redirect.searchParams.set(
+          "integration",
+          setup.data.setup_action === "request"
+            ? "github_installation_requested"
+            : "github_installed",
+        );
+        return reply.redirect(redirect.toString());
+      }
       return reply.status(400).send({ error: "invalid_github_callback" });
+    }
     const [states] = await database().query<OAuthStateRow[]>(
       `SELECT BIN_TO_UUID(id) AS id,BIN_TO_UUID(team_id) AS teamId,BIN_TO_UUID(user_id) AS userId,return_path AS returnPath
        FROM oauth_authorization_states WHERE state_hash=? AND provider='github'

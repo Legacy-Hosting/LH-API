@@ -356,7 +356,8 @@ test("user authorization preserves deployments and is not fixed to one organizat
 		),
 		"utf8",
 	);
-	assert.doesNotMatch(routes, /githubInstallationUrl|setup_action/);
+	// The install return may only bounce to the panel: its installation_id is never trusted.
+	assert.doesNotMatch(routes, /githubInstallationUrl|\.data\.installation_id/);
 	assert.doesNotMatch(routes, /ensureGitHubOrganizationInstallation/);
 	assert.doesNotMatch(service, /DELETE FROM integration_resources/);
 	assert.doesNotMatch(service, /integration_resources SET enabled=FALSE/);
