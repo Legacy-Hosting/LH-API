@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.2 — 2026-12-14
+
+- Fix database creation on DigitalOcean clusters: the grant check now reads identifiers quoted with double quotes (the clusters run with `ANSI_QUOTES`), so a correctly isolated user is no longer rejected.
+- Report database and DigitalOcean failures as 422 with their message, instead of 502, which the panel showed as "API temporarily unavailable".
+
 ## 1.4.1 — 2026-12-14
 
 - The DigitalOcean connection, cluster management and cluster registration are for platform admins only. Clusters added to the panel are offered to every workspace for new databases.

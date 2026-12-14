@@ -164,8 +164,10 @@ function escapeRegExp(value: string) {
 
 /** True when SHOW GRANTS output gives the user nothing beyond its own database. */
 export function grantsAreIsolated(grants: string[], databaseName: string) {
+  // Identifiers are quoted with backticks, or double quotes under ANSI_QUOTES.
+  const name = escapeRegExp(grantDatabasePattern(databaseName));
   const own = new RegExp(
-    `^GRANT [A-Z ,_]+ ON \`${escapeRegExp(grantDatabasePattern(databaseName))}\`\\.\\* TO `,
+    `^GRANT [A-Z ,_]+ ON (?:\`${name}\`|"${name}")\\.\\* TO `,
     "i",
   );
   return grants.every(

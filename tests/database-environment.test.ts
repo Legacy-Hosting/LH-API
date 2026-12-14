@@ -110,6 +110,17 @@ test("grants escape wildcards and isolation check rejects global grants", () => 
     ),
     false,
   );
+  // DigitalOcean clusters run with ANSI_QUOTES.
+  assert.equal(
+    grantsAreIsolated(
+      [
+        'GRANT USAGE ON *.* TO "u_my_abc"@"%"',
+        'GRANT ALL PRIVILEGES ON "my\\_db\\_abc".* TO "u_my_abc"@"%"',
+      ],
+      "my_db_abc",
+    ),
+    true,
+  );
   // An unescaped grant would also match other databases.
   assert.equal(
     grantsAreIsolated([`GRANT ALL PRIVILEGES ON \`my_db_abc\`.* TO ${user}`], "my_db_abc"),

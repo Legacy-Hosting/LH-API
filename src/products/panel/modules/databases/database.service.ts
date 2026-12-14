@@ -524,7 +524,7 @@ export async function createDatabase(
         ? error.code
         : "database_create_failed",
       message,
-      502,
+      422,
     );
   }
   await database().execute(
@@ -563,7 +563,7 @@ export async function deleteDatabase(actor: Actor, databaseId: string) {
         ? error.code
         : "database_delete_failed",
       message,
-      502,
+      422,
     );
   }
   const connection = await database().getConnection();

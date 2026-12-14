@@ -112,7 +112,7 @@ function failure(request: FastifyRequest, reply: FastifyReply, error: unknown) {
           : error.code === "digitalocean_invalid_request" ||
               error.code === "digitalocean_forbidden"
             ? 400
-            : 502;
+            : 422;
     return reply.status(status).send({ error: error.code, message: error.message });
   }
   logEvent("error", "databases.request_failed", {
