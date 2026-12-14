@@ -1,3 +1,4 @@
+import { linkedDatabaseEnvironment } from "../databases/database.service.js";
 import {
   randomToken,
   tokenHash,
@@ -555,6 +556,13 @@ async function prepareCommand(
         processEnvironment.set(variable.processName, scoped);
       }
     }
+  }
+  if (command.applicationId && needsEnvironment) {
+    // Linked databases: generated values win over same-named custom variables.
+    Object.assign(
+      generatedEnvironment,
+      await linkedDatabaseEnvironment(command.applicationId, db),
+    );
   }
   if (needsEnvironment) {
     for (const process of processes) {

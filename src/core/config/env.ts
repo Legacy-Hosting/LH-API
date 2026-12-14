@@ -76,6 +76,14 @@ const schema = z
   CLOUDFLARE_OAUTH_SCOPES: z
     .string()
     .default("dns.read dns.write zone.read user-details.read offline_access"),
+  DIGITALOCEAN_OAUTH_CLIENT_ID: z.string().min(1).optional(),
+  DIGITALOCEAN_OAUTH_CLIENT_SECRET: z.string().min(1).optional(),
+  DIGITALOCEAN_OAUTH_REDIRECT_URI: z.string().url().optional(),
+  DIGITALOCEAN_OAUTH_SCOPES: z.string().default("read write"),
+  DIGITALOCEAN_API_ORIGIN: z
+    .string()
+    .url()
+    .default("https://api.digitalocean.com"),
   ACME_EMAIL: z.string().email().optional(),
   CERTIFICATE_RENEWAL_DAYS: z.coerce.number().int().min(7).max(60).default(30),
   CERTIFICATE_SCHEDULER_INTERVAL_MINUTES: z.coerce

@@ -9,7 +9,7 @@ import { requireSession } from "../auth/auth.guard.js";
 import type { SessionUser } from "../auth/auth.types.js";
 import { effectiveUserId } from "../auth/support-context.js";
 import { requireTeam, teamFrom } from "../teams/team.context.js";
-import { encryptSecret } from "../../security/secrets.js";
+import { decryptSecret, encryptSecret } from "../../security/secrets.js";
 import { errorMessage, logEvent } from "../../observability/log.js";
 import {
   CloudflareTokenEndpointError,
@@ -21,6 +21,14 @@ import {
   cloudflareZones,
   exchangeCloudflareCode,
 } from "./cloudflare-oauth.js";
+import {
+  DigitalOceanError,
+  digitalOceanAuthorizationUrl,
+  digitalOceanConfigured,
+  exchangeDigitalOceanCode,
+  revokeDigitalOceanToken,
+  type DigitalOceanTokenSet,
+} from "./digitalocean.js";
 import {
   githubAppInstallationUrl,
   githubUserAuthorizationUrl,
@@ -68,7 +76,7 @@ function canRefreshRepositories(role: string) {
 
 async function disconnectIntegration(
   integrationId: string,
-  provider: "github" | "cloudflare",
+  provider: "github" | "cloudflare" | "digitalocean",
   teamId: string,
   userId: string,
 ) {
@@ -645,4 +653,244 @@ export const integrationRoutes: FastifyPluginAsync = async (app) => {
       return reply.redirect(redirect.toString());
     }
   });
+
+  app.get(
+    "/digitalocean",
+    { preHandler: [requireSession, requireTeam] },
+    async (request) => {
+      const team = teamFrom(request);
+      const [connections] = await database().query<
+        (RowDataPacket & {
+          id: string;
+          displayName: string;
+          email: string | null;
+          teamName: string | null;
+          scope: string | null;
+          tokenExpiresAt: Date | null;
+          authStatus: string;
+          createdAt: Date;
+        })[]
+      >(
+        `SELECT BIN_TO_UUID(id) AS id,display_name AS displayName,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.email')) AS email,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.teamName')) AS teamName,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.scope')) AS scope,
+              token_expires_at AS tokenExpiresAt,auth_status AS authStatus,created_at AS createdAt
+       FROM integrations WHERE team_id=UUID_TO_BIN(?) AND provider='digitalocean'
+         AND disconnected_at IS NULL ORDER BY created_at`,
+        [team.id],
+      );
+      return {
+        data: connections.map((connection) => ({
+          ...connection,
+          reauthorizationRequired:
+            connection.authStatus === "reauthorization_required",
+        })),
+        meta: { team, configured: digitalOceanConfigured() },
+      };
+    },
+  );
+
+  app.post(
+    "/digitalocean/connect",
+    { preHandler: [requireSession, requireTeam] },
+    async (request, reply) => {
+      const body = connectBody.safeParse(request.body ?? {});
+      if (!body.success)
+        return reply.status(400).send({ error: "validation_error" });
+      const team = teamFrom(request);
+      if (!canManageIntegrations(team.role))
+        return reply.status(403).send({ error: "team_admin_required" });
+      const user = userFrom(request);
+      if (user.supportUserId)
+        return reply.status(403).send({ error: "support_action_not_allowed" });
+      if (!digitalOceanConfigured())
+        return reply.status(503).send({
+          error: "digitalocean_not_configured",
+          message: "DigitalOcean OAuth is not configured on the API yet.",
+        });
+      const state = randomToken(32);
+      await database().execute(
+        `INSERT INTO oauth_authorization_states (id,team_id,user_id,provider,state_hash,return_path,expires_at)
+       VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'digitalocean',?,?,CURRENT_TIMESTAMP(3)+INTERVAL 10 MINUTE)`,
+        [
+          randomUUID(),
+          team.id,
+          user.id,
+          tokenHash(state),
+          body.data.returnPath,
+        ],
+      );
+      return {
+        data: { authorizationUrl: digitalOceanAuthorizationUrl(state) },
+      };
+    },
+  );
+
+  app.get("/digitalocean/callback", async (request, reply) => {
+    const query = callbackQuery.safeParse(request.query);
+    if (!query.success)
+      return reply.status(400).send({ error: "invalid_oauth_callback" });
+    const [states] = await database().query<OAuthStateRow[]>(
+      `SELECT BIN_TO_UUID(id) AS id,BIN_TO_UUID(team_id) AS teamId,BIN_TO_UUID(user_id) AS userId,return_path AS returnPath
+       FROM oauth_authorization_states WHERE state_hash=? AND provider='digitalocean'
+         AND consumed_at IS NULL AND expires_at>CURRENT_TIMESTAMP(3) LIMIT 1`,
+      [tokenHash(query.data.state)],
+    );
+    const state = states[0];
+    if (!state)
+      return reply
+        .status(400)
+        .send({ error: "invalid_or_expired_oauth_state" });
+    const [consumed] = await database().execute<ResultSetHeader>(
+      `UPDATE oauth_authorization_states SET consumed_at=CURRENT_TIMESTAMP(3)
+       WHERE id=UUID_TO_BIN(?) AND consumed_at IS NULL AND expires_at>CURRENT_TIMESTAMP(3)`,
+      [state.id],
+    );
+    if (!consumed.affectedRows)
+      return reply
+        .status(400)
+        .send({ error: "invalid_or_expired_oauth_state" });
+
+    const redirect = new URL(state.returnPath, env.PANEL_ORIGIN);
+    if (query.data.error || !query.data.code) {
+      redirect.searchParams.set("integration", "digitalocean_denied");
+      return reply.redirect(redirect.toString());
+    }
+
+    try {
+      const tokens = await exchangeDigitalOceanCode(query.data.code);
+      const info = tokens.info ?? {};
+      // One integration per DigitalOcean team the user authorized.
+      const externalId = info.team_uuid || info.uuid;
+      if (!externalId)
+        throw new Error("DigitalOcean did not return an account identity");
+      const displayName =
+        info.team_name || info.email || info.name || "DigitalOcean account";
+      const tokenExpiresAt = tokens.expires_in
+        ? new Date(Date.now() + tokens.expires_in * 1000)
+        : null;
+      const stored: DigitalOceanTokenSet = {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_in: tokens.expires_in,
+        token_type: tokens.token_type,
+        scope: tokens.scope,
+      };
+      const [existing] = await database().query<
+        (RowDataPacket & { id: string })[]
+      >(
+        `SELECT BIN_TO_UUID(id) AS id FROM integrations
+         WHERE team_id=UUID_TO_BIN(?) AND provider='digitalocean' AND external_account_id=? LIMIT 1`,
+        [state.teamId, externalId],
+      );
+      const integrationId = existing[0]?.id ?? randomUUID();
+      await database().execute(
+        `INSERT INTO integrations
+         (id,team_id,provider,auth_method,connection_scope,external_account_id,display_name,encrypted_credentials,token_expires_at,metadata,disconnected_at)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'digitalocean','oauth','customer',?,?,?,?,?,NULL)
+         ON DUPLICATE KEY UPDATE display_name=VALUES(display_name),encrypted_credentials=VALUES(encrypted_credentials),
+           token_expires_at=VALUES(token_expires_at),metadata=VALUES(metadata),disconnected_at=NULL,
+           credentials_version=credentials_version+1,auth_status='connected',auth_error_code=NULL,
+           auth_error_at=NULL,refresh_failure_count=0,last_refreshed_at=CURRENT_TIMESTAMP(3),
+           updated_at=CURRENT_TIMESTAMP(3)`,
+        [
+          integrationId,
+          state.teamId,
+          externalId,
+          displayName.slice(0, 191),
+          encryptSecret(JSON.stringify(stored)),
+          tokenExpiresAt,
+          JSON.stringify({
+            scope: tokens.scope ?? env.DIGITALOCEAN_OAUTH_SCOPES,
+            email: info.email ?? null,
+            name: info.name ?? null,
+            teamName: info.team_name ?? null,
+            userUuid: info.uuid ?? null,
+          }),
+        ],
+      );
+      await database().execute(
+        `INSERT INTO audit_events (team_id,user_id,product_key,action,resource_type,resource_id,metadata)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),'panel','integration.digitalocean.connected','integration',?,?)`,
+        [
+          state.teamId,
+          state.userId,
+          integrationId,
+          JSON.stringify({ reauthorized: Boolean(existing[0]) }),
+        ],
+      );
+      logEvent("info", "digitalocean.oauth.connected", {
+        integrationId,
+        teamId: state.teamId,
+        correlationId: request.id,
+        reauthorized: Boolean(existing[0]),
+      });
+      redirect.searchParams.set("integration", "digitalocean_connected");
+      return reply.redirect(redirect.toString());
+    } catch (error) {
+      logEvent("error", "digitalocean.oauth.connect_failed", {
+        teamId: state.teamId,
+        correlationId: request.id,
+        errorType:
+          error instanceof DigitalOceanError ? error.code : "connect_failed",
+        message: errorMessage(error),
+      });
+      redirect.searchParams.set("integration", "digitalocean_failed");
+      return reply.redirect(redirect.toString());
+    }
+  });
+
+  app.delete(
+    "/digitalocean/:integrationId",
+    { preHandler: [requireSession, requireTeam] },
+    async (request, reply) => {
+      const params = integrationParams.safeParse(request.params);
+      if (!params.success)
+        return reply.status(400).send({ error: "validation_error" });
+      const team = teamFrom(request);
+      if (!canManageIntegrations(team.role))
+        return reply.status(403).send({ error: "team_admin_required" });
+      const [rows] = await database().query<
+        (RowDataPacket & { encryptedCredentials: Buffer })[]
+      >(
+        `SELECT encrypted_credentials AS encryptedCredentials FROM integrations
+         WHERE id=UUID_TO_BIN(?) AND team_id=UUID_TO_BIN(?) AND provider='digitalocean'
+           AND disconnected_at IS NULL LIMIT 1`,
+        [params.data.integrationId, team.id],
+      );
+      if (!rows[0])
+        return reply.status(404).send({ error: "integration_not_found" });
+      const [inUse] = await database().query<RowDataPacket[]>(
+        `SELECT 1 FROM managed_databases m JOIN database_clusters c ON c.id=m.cluster_id
+         WHERE c.integration_id=UUID_TO_BIN(?) AND c.deleted_at IS NULL AND m.deleted_at IS NULL LIMIT 1`,
+        [params.data.integrationId],
+      );
+      if (inUse[0])
+        return reply.status(409).send({
+          error: "digitalocean_in_use",
+          message:
+            "Databases still use clusters from this DigitalOcean connection. Delete them or remove the cluster first.",
+        });
+      try {
+        const tokens = JSON.parse(
+          decryptSecret(rows[0].encryptedCredentials),
+        ) as Partial<DigitalOceanTokenSet>;
+        if (tokens.access_token) await revokeDigitalOceanToken(tokens.access_token);
+      } catch {
+        // Revocation is best effort.
+      }
+      await disconnectIntegration(
+        params.data.integrationId,
+        "digitalocean",
+        team.id,
+        userFrom(request).id,
+      );
+      await database().execute(
+        "UPDATE database_clusters SET deleted_at=CURRENT_TIMESTAMP(3) WHERE integration_id=UUID_TO_BIN(?) AND deleted_at IS NULL",
+        [params.data.integrationId],
+      );
+      return reply.status(204).send();
+    },
+  );
 };

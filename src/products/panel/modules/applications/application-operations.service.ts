@@ -1,3 +1,4 @@
+import { applicationDatabaseLinks } from "../databases/database.service.js";
 import { randomUUID } from "node:crypto";
 import type { RowDataPacket } from "mysql2";
 import { database } from "../../../../core/database/mysql.js";
@@ -164,6 +165,7 @@ export async function getApplicationDetails(
         .map((variable) => variable.key),
     })),
     persistentPaths: persistentPaths[0],
+    databases: await applicationDatabaseLinks(applicationId),
     hostnames: hostnames[0].map((item) => ({
       ...item,
       primary: Boolean(item.primary),

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0 — 2026-12-14
+
+- Connect DigitalOcean through OAuth (Settings → Integrations). Tokens are encrypted, refreshed before expiry under a row lock, and revoked on disconnect.
+- Manage DigitalOcean managed database clusters from the panel: list, create and delete MySQL clusters, and register a cluster for customer databases. Platform admins can share a registered cluster with every workspace.
+- Customer databases: create a MySQL database with its own user on an available cluster. The user is granted only its own database (wildcards escaped) and the grants are verified before the database is offered; anything created is removed on failure. Show connection details, rotate the password and delete the database.
+- Connect a database to an application. Deploy, start and restart commands receive host, port, username, password, database name and the cluster CA as base64, under default names (`DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `DB_DATABASE`, `DB_CA_BASE64`) or names chosen per application.
+- Migration 031 adds `database_clusters`, `managed_databases` and `application_database_links`, and the `digitalocean` provider.
+
 ## 1.3.8 — 2026-12-12
 
 - Allow `dotnet` as the executable for application processes and for install, build and check commands, so .NET applications can be deployed.
