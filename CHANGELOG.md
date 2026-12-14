@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.4 — 2026-12-14
+
+- Fix new database users being denied access to their own database on DigitalOcean MySQL 8.4: with `partial_revokes` on, database names in grants are literal, so the name is no longer escaped there.
+- Before a database is offered, connect as its new user and create and drop a table; on failure everything is removed and the error is shown.
+
 ## 1.4.3 — 2026-12-14
 
 - Fix the GitHub App install return: GitHub sends the user back to the callback without our state after installing the App or changing its repository access, which failed with `invalid_github_callback`. The API now sends the user to Settings → Integrations, where the panel finishes the connection with a fresh authorization.
