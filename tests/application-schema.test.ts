@@ -213,3 +213,50 @@ test(".NET applications can use dotnet for install, build, and the process", () 
     false,
   );
 });
+
+test("new applications can connect an existing or a new database", () => {
+  const existing = createApplicationSchema.safeParse({
+    ...base,
+    database: {
+      mode: "existing",
+      databaseId: "22222222-2222-4222-8222-222222222222",
+    },
+  });
+  assert.equal(existing.success, true);
+  assert.equal(
+    existing.success && existing.data.database?.environmentNames.host,
+    "DB_HOST",
+  );
+  const created = createApplicationSchema.safeParse({
+    ...base,
+    database: {
+      mode: "new",
+      clusterId: "33333333-3333-4333-8333-333333333333",
+      name: "bifrost-db",
+      environmentNames: { host: "MYSQL_HOST" },
+    },
+  });
+  assert.equal(created.success, true);
+  assert.equal(
+    created.success && created.data.database?.environmentNames.host,
+    "MYSQL_HOST",
+  );
+  assert.equal(
+    createApplicationSchema.safeParse({
+      ...base,
+      database: { mode: "new", clusterId: "33333333-3333-4333-8333-333333333333", name: "1bad" },
+    }).success,
+    false,
+  );
+  assert.equal(
+    createApplicationSchema.safeParse({
+      ...base,
+      database: {
+        mode: "existing",
+        databaseId: "22222222-2222-4222-8222-222222222222",
+        environmentNames: { port: "PORT" },
+      },
+    }).success,
+    false,
+  );
+});

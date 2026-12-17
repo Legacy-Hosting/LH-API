@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0 — 2026-12-17
+
+- Creating an application can connect a database: an existing one of the workspace, or a new one created on an available cluster. The link is saved in the same transaction as the application, so the first deploy already gets the database variables, with default or custom names. A new database is removed again if the application cannot be created.
+
 ## 1.4.5 — 2026-12-14
 
 - Fix push auto-deploy for repositories that also have an org or repository webhook: GitHub sends both copies with the same delivery id, and when the copy without an installation id arrived first the GitHub App copy was dropped as a duplicate. The App copy now takes over that row and queues the deploys, without forwarding the push to Hub twice.

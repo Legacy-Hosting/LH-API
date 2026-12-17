@@ -457,6 +457,13 @@ export async function listDatabases(teamId: string) {
   }));
 }
 
+/** Throws unless the workspace owns the database and it is ready to link. */
+export async function assertLinkableDatabase(teamId: string, databaseId: string) {
+  const row = await databaseForTeam(teamId, databaseId);
+  if (row.status !== "ready")
+    throw new DatabaseServiceError("database_not_ready", "Database is not ready", 409);
+}
+
 async function databaseForTeam(teamId: string, databaseId: string) {
   const [rows] = await database().query<DatabaseRow[]>(
     `SELECT ${DATABASE_COLUMNS} FROM managed_databases m

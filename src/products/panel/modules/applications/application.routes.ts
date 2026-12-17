@@ -1,3 +1,10 @@
+import {
+  assertLinkableDatabase,
+  createDatabase,
+  DatabaseServiceError,
+  deleteDatabase,
+} from "../databases/database.service.js";
+import { effectiveUserId } from "../../../../shared/modules/auth/support-context.js";
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import {
   createApplicationSchema,
@@ -133,7 +140,55 @@ export const applicationRoutes: FastifyPluginAsync = async (app) => {
         return reply.status(403).send({ error: "team_write_required" });
       const user = (request as FastifyRequest & { sessionUser: SessionUser })
         .sessionUser;
-      const created = await createApplication(result.data, team, user);
+      // A new database is created first; it is removed again if the
+      // application cannot be created.
+      let databaseLink: {
+        databaseId: string;
+        environmentNames: Record<string, string>;
+      } | null = null;
+      let createdDatabaseId: string | null = null;
+      const databaseActor = { teamId: team.id, userId: effectiveUserId(user) };
+      if (result.data.database) {
+        try {
+          if (result.data.database.mode === "new") {
+            const createdDatabase = await createDatabase(databaseActor, {
+              clusterId: result.data.database.clusterId,
+              name: result.data.database.name,
+            });
+            createdDatabaseId = createdDatabase.id;
+          } else {
+            await assertLinkableDatabase(team.id, result.data.database.databaseId);
+          }
+        } catch (error) {
+          if (error instanceof DatabaseServiceError)
+            return reply
+              .status(error.status)
+              .send({ error: error.code, message: error.message });
+          throw error;
+        }
+        databaseLink = {
+          databaseId:
+            createdDatabaseId ??
+            (result.data.database.mode === "existing"
+              ? result.data.database.databaseId
+              : ""),
+          environmentNames: result.data.database.environmentNames,
+        };
+      }
+      let created: Awaited<ReturnType<typeof createApplication>>;
+      try {
+        created = await createApplication(result.data, team, user, databaseLink);
+      } catch (error) {
+        if (createdDatabaseId)
+          await deleteDatabase(databaseActor, createdDatabaseId).catch(
+            (cleanupError: unknown) =>
+              request.log.error(
+                { err: cleanupError, databaseId: createdDatabaseId },
+                "could not remove the database created for a failed application",
+              ),
+          );
+        throw error;
+      }
       if (user.isPlatformAdmin)
         return reply.status(201).send({ data: created });
       const customerData: Record<string, unknown> = { ...created };

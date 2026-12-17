@@ -764,6 +764,10 @@ export async function createApplication(
   input: CreateApplication,
   team: TeamContext,
   user: SessionUser,
+  databaseLink: {
+    databaseId: string;
+    environmentNames: Record<string, string>;
+  } | null = null,
 ) {
   const backgroundApplication =
     input.processes.length > 0 && !input.processes.some((process) => process.public);
@@ -1044,6 +1048,21 @@ export async function createApplication(
         `INSERT INTO application_persistent_paths (id,application_id,relative_path,path_type)
          VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),?,?)`,
         [randomUUID(), applicationId, path.path, path.type],
+      );
+    }
+    // Linked in the same transaction, so the first deploy already gets the variables.
+    if (databaseLink) {
+      await connection.execute(
+        `INSERT INTO application_database_links
+         (id,application_id,managed_database_id,environment_names,created_by)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,UUID_TO_BIN(?))`,
+        [
+          randomUUID(),
+          applicationId,
+          databaseLink.databaseId,
+          JSON.stringify(databaseLink.environmentNames),
+          effectiveUserId(user),
+        ],
       );
     }
 

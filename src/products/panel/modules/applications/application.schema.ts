@@ -1,3 +1,8 @@
+import {
+  databaseNameInput,
+  DEFAULT_DATABASE_ENVIRONMENT_NAMES,
+  environmentNamesSchema,
+} from "../databases/database-environment.js";
 import { z } from "zod";
 
 const hostname = z
@@ -255,6 +260,25 @@ export const createApplicationSchema = z
     buildCommand: runtimeCommand.nullable().optional(),
     checkCommands: z.array(runtimeCommand).max(10).default([]),
     persistentPaths: z.array(persistentPath).max(50).default([]),
+    database: z
+      .discriminatedUnion("mode", [
+        z.object({
+          mode: z.literal("existing"),
+          databaseId: z.string().uuid(),
+          environmentNames: environmentNamesSchema.default(
+            DEFAULT_DATABASE_ENVIRONMENT_NAMES,
+          ),
+        }),
+        z.object({
+          mode: z.literal("new"),
+          clusterId: z.string().uuid(),
+          name: databaseNameInput,
+          environmentNames: environmentNamesSchema.default(
+            DEFAULT_DATABASE_ENVIRONMENT_NAMES,
+          ),
+        }),
+      ])
+      .optional(),
   })
   .refine((value) => !("PORT" in value.environment), {
     path: ["environment", "PORT"],

@@ -109,6 +109,21 @@ async function cleanup(ids: Fixture) {
     await db.execute(sql, [id]).catch(() => undefined);
 }
 
+async function queueCommand(
+  nodeId: string,
+  applicationId: string,
+  type: "stop" | "restart" | "logs",
+  ageSeconds: number,
+) {
+  const id = randomUUID();
+  await database().execute(
+    `INSERT INTO node_commands (id,node_id,application_id,command_type,payload,created_at)
+     VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),?,?,CURRENT_TIMESTAMP(3)-INTERVAL ? SECOND)`,
+    [id, nodeId, applicationId, type, JSON.stringify(type === "logs" ? { lines: 50 } : {}), ageSeconds],
+  );
+  return id;
+}
+
 async function queueCertificate(ids: Fixture) {
   const id = randomUUID();
   await database().execute(
@@ -215,6 +230,87 @@ test("agent command queue on MySQL", { skip: !enabled }, async (t) => {
       assert.equal(results.filter(Boolean).length, 1);
     } finally {
       await cleanup(ids);
+    }
+  });
+
+  await t.test("different applications on one node run in parallel, one command per application", async () => {
+    const first = await createFixture();
+    const second = await createFixture();
+    try {
+      await database().execute(
+        "UPDATE applications SET node_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+        [first.node, second.application],
+      );
+      const firstStop = await queueCommand(first.node, first.application, "stop", 30);
+      const firstRestart = await queueCommand(first.node, first.application, "restart", 20);
+      const secondStop = await queueCommand(first.node, second.application, "stop", 10);
+      const logs = await queueCommand(first.node, first.application, "logs", 5);
+
+      // Concurrent claims from one node: each application gets exactly one command.
+      const claimed = await Promise.all([
+        claimAgentCommand(first.node, dependencies()),
+        claimAgentCommand(first.node, dependencies()),
+      ]);
+      assert.deepEqual(
+        claimed.map((item) => item?.id).sort(),
+        [firstStop, secondStop].sort(),
+      );
+      // The first application's restart waits for its stop; a log snapshot does not.
+      assert.equal((await claimAgentCommand(first.node, dependencies()))?.id, logs);
+      assert.equal(await claimAgentCommand(first.node, dependencies()), null);
+      assert.equal((await command(firstRestart)).status, "queued");
+
+      const stop = claimed.find((item) => item?.id === firstStop)!;
+      await completeAgentCommand(first.node, {
+        commandId: firstStop,
+        leaseToken: stop.leaseToken,
+        succeeded: true,
+        output: "stopped",
+      });
+      assert.equal((await claimAgentCommand(first.node, dependencies()))?.id, firstRestart);
+    } finally {
+      await database()
+        .execute("DELETE FROM node_commands WHERE node_id=UUID_TO_BIN(?)", [first.node])
+        .catch(() => undefined);
+      await cleanup(second);
+      await cleanup(first);
+    }
+  });
+
+  await t.test("certificate commands on one node run one at a time", async () => {
+    const first = await createFixture();
+    const second = await createFixture();
+    try {
+      await database().execute(
+        "UPDATE applications SET node_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+        [first.node, second.application],
+      );
+      const firstProxy = await queueCertificate(first);
+      const secondProxy = randomUUID();
+      await database().execute(
+        `INSERT INTO node_commands (id,node_id,application_id,command_type,payload)
+         VALUES (UUID_TO_BIN(?),UUID_TO_BIN(?),UUID_TO_BIN(?),'configure_proxy',?)`,
+        [
+          secondProxy,
+          first.node,
+          second.application,
+          JSON.stringify({ domainId: second.domain, hostname: second.hostname, rootDomain: second.rootDomain }),
+        ],
+      );
+      const stop = await queueCommand(first.node, second.application, "stop", -1);
+      const claimed = await claimAgentCommand(first.node, dependencies());
+      assert.ok(claimed && [firstProxy, secondProxy].includes(claimed.id));
+      const waiting = claimed.id === firstProxy ? secondProxy : firstProxy;
+      // The other certificate command waits; other work on the node does not.
+      assert.equal((await claimAgentCommand(first.node, dependencies()))?.id, stop);
+      assert.equal(await claimAgentCommand(first.node, dependencies()), null);
+      assert.equal((await command(waiting)).status, "queued");
+    } finally {
+      await database()
+        .execute("DELETE FROM node_commands WHERE node_id=UUID_TO_BIN(?)", [first.node])
+        .catch(() => undefined);
+      await cleanup(second);
+      await cleanup(first);
     }
   });
 
