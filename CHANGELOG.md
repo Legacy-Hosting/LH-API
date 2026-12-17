@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.2 — 2026-12-17
+
+- A node agent can run several commands at once (LH-Agent 1.0.39). The claim now leases at most one command per application at a time (log snapshots excepted) and one certificate command (`configure_proxy`, `renew_certificate`) per node; otherwise the queue stays first in, first out. Claims for one node are serialized with a named MySQL lock, so two concurrent claims can never lease two commands of the same application.
+
 ## 1.5.1 — 2026-12-17
 
 - Same as 1.5.0 without the agent command-claim changes, which were included by mistake and are not finished.

@@ -19,6 +19,8 @@ import { isCloudflareIntegrationError } from "../../../../shared/modules/integra
  *   to the queue without consuming a delivery attempt.
  * - A delivered lease that expires is retried with backoff until
  *   MAX_DELIVERY_ATTEMPTS, then failed permanently.
+ * - An agent runs several leases at once: never two non-log commands of one
+ *   application, and never two certificate commands on one node.
  */
 
 export const MAX_DELIVERY_ATTEMPTS = 3;
