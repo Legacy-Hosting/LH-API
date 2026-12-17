@@ -152,56 +152,6 @@ function commandLogFields(nodeId: string, command: CommandRow) {
   };
 }
 
-/**
- * A node agent runs several commands at once. Claims for one node are
- * serialized with a named lock so the "one active command per application"
- * and "one certificate command per node" checks below always see the leases
- * committed by the previous claim (SKIP LOCKED alone would let two concurrent
- * claims lease two commands of the same application).
- */
-const NODE_CLAIM_LOCK_WAIT_SECONDS = 10;
-
-function nodeClaimLockName(nodeId: string) {
-  return `lh:node-claim:${nodeId}`;
-}
-
-async function inNodeClaimTransaction<T>(
-  pool: Pool,
-  nodeId: string,
-  action: (connection: PoolConnection) => Promise<T>,
-): Promise<T | null> {
-  const name = nodeClaimLockName(nodeId);
-  const connection = await pool.getConnection();
-  let healthy = true;
-  try {
-    const [[lock]] = await connection.query<
-      (RowDataPacket & { acquired: number | null })[]
-    >("SELECT GET_LOCK(?, ?) AS acquired", [name, NODE_CLAIM_LOCK_WAIT_SECONDS]);
-    if (Number(lock?.acquired) !== 1) return null;
-    try {
-      await connection.beginTransaction();
-      try {
-        const result = await action(connection);
-        await connection.commit();
-        return result;
-      } catch (error) {
-        await connection.rollback();
-        throw error;
-      }
-    } finally {
-      try {
-        await connection.query("SELECT RELEASE_LOCK(?)", [name]);
-      } catch {
-        // A broken connection releases the lock server-side; never reuse it.
-        healthy = false;
-      }
-    }
-  } finally {
-    if (healthy) connection.release();
-    else connection.destroy();
-  }
-}
-
 async function inTransaction<T>(
   pool: Pool,
   action: (connection: PoolConnection) => Promise<T>,
@@ -441,32 +391,12 @@ export async function recoverExpiredLeases(
   });
 }
 
-/**
- * Commands that never conflict with other work on the same application
- * (read-only log snapshots) run beside it instead of waiting.
- */
-const PARALLEL_COMMAND_TYPES = ["logs"] as const;
-/**
- * Certificate work runs certbot and rewrites Nginx; certbot refuses to run
- * twice on one host, so a node runs one of these at a time and a burst of
- * renewals never fills every agent slot.
- */
-const NODE_SERIAL_COMMAND_TYPES = ["configure_proxy", "renew_certificate"] as const;
-const sqlList = (values: readonly string[]) =>
-  values.map((value) => `'${value}'`).join(",");
-const PARALLEL_COMMAND_SQL = sqlList(PARALLEL_COMMAND_TYPES);
-const NODE_SERIAL_COMMAND_SQL = sqlList(NODE_SERIAL_COMMAND_TYPES);
-
-/**
- * Atomically takes the next ready command for preparation. Commands run in
- * parallel on a node, but never two non-log commands for one application and
- * never two certificate commands on one node. Otherwise strictly FIFO.
- */
+/** Atomically takes the next ready command for preparation. */
 async function leaseNextCommand(
   nodeId: string,
   dependencies: CommandDependencies,
 ) {
-  return inNodeClaimTransaction(dependencies.database(), nodeId, async (connection) => {
+  return inTransaction(dependencies.database(), async (connection) => {
     const [rows] = await connection.query<CommandRow[]>(
       `SELECT BIN_TO_UUID(c.id) AS id,c.command_type AS commandType,c.payload,
               c.attempts,c.preparation_attempts AS preparationAttempts,
@@ -491,20 +421,6 @@ async function leaseNextCommand(
              WHERE proxy.application_id=c.application_id
                AND proxy.command_type='configure_proxy'
                AND proxy.status IN ('queued','leased')
-           )
-         )
-         AND (
-           c.command_type IN (${PARALLEL_COMMAND_SQL}) OR c.application_id IS NULL OR NOT EXISTS (
-             SELECT 1 FROM node_commands busy_app
-             WHERE busy_app.application_id=c.application_id AND busy_app.status='leased'
-               AND busy_app.command_type NOT IN (${PARALLEL_COMMAND_SQL})
-           )
-         )
-         AND NOT (
-           c.command_type IN (${NODE_SERIAL_COMMAND_SQL}) AND EXISTS (
-             SELECT 1 FROM node_commands busy_node
-             WHERE busy_node.node_id=c.node_id AND busy_node.status='leased'
-               AND busy_node.command_type IN (${NODE_SERIAL_COMMAND_SQL})
            )
          )
        ORDER BY c.created_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED`,

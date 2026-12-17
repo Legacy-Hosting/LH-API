@@ -1,6 +1,10 @@
 # Changelog
 
-## 1.5.0 — 2026-12-17
+## 1.5.1 — 2026-12-17
+
+- Same as 1.5.0 without the agent command-claim changes, which were included by mistake and are not finished.
+
+## 1.5.0 — 2026-12-17 (not deployed)
 
 - Creating an application can connect a database: an existing one of the workspace, or a new one created on an available cluster. The link is saved in the same transaction as the application, so the first deploy already gets the database variables, with default or custom names. A new database is removed again if the application cannot be created.
 
