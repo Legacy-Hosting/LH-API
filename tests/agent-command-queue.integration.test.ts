@@ -238,7 +238,7 @@ test("agent command queue on MySQL", { skip: !enabled }, async (t) => {
     const second = await createFixture();
     try {
       await database().execute(
-        "UPDATE applications SET node_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+        "UPDATE applications SET node_id=UUID_TO_BIN(?),internal_port=3101 WHERE id=UUID_TO_BIN(?)",
         [first.node, second.application],
       );
       const firstStop = await queueCommand(first.node, first.application, "stop", 30);
@@ -282,7 +282,7 @@ test("agent command queue on MySQL", { skip: !enabled }, async (t) => {
     const second = await createFixture();
     try {
       await database().execute(
-        "UPDATE applications SET node_id=UUID_TO_BIN(?) WHERE id=UUID_TO_BIN(?)",
+        "UPDATE applications SET node_id=UUID_TO_BIN(?),internal_port=3101 WHERE id=UUID_TO_BIN(?)",
         [first.node, second.application],
       );
       const firstProxy = await queueCertificate(first);
